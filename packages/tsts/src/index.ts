@@ -258,6 +258,7 @@ export type {
   ResolvedCallArgumentEvidence,
   ResolvedCallArgumentMap,
   ResolvedCallEvidence,
+  ResolvedCallInterfaceApplication,
   ResolvedCallInferenceContribution,
   ResolvedCallInferenceEvidence,
   ResolvedCallInferenceOrigin,
@@ -269,6 +270,7 @@ export type {
   ResolvedCheckerBackingConstraint,
   ResolvedCheckerDiagnosticOwnership,
   ResolvedCheckerDiagnosticCoverage,
+  ResolvedInterfaceCallOccurrence,
   ResolvedOriginalSignatureEvidence,
 } from "./internal/checker/types.js";
 export { readOriginalSignature } from "./internal/checker/original-signature-evidence.js";

@@ -1,5 +1,7 @@
 import type { bool, int } from "../../../go/scalars.js";
 import { admitNativeChecker, markNativeCheckerProvisional } from "../resource-admission.js";
+import type { ResolvedInterfaceCallOccurrence } from "../selected-call-contracts.js";
+import { appendSignaturesWithOccurrences, Checker_getSignaturesOfStructuredType } from "./signatures.js";
 import type { LiteralConstructionOwner } from "./literal-creation.js";
 import { activeBackingCandidate, checkedComponent, withBackingConstraint } from "./backing-constraint-evidence.js";
 import type { ExtensionConditionalCapture } from "../../../extensions/conditional-type-evidence.js";
@@ -13394,6 +13396,86 @@ function objectMemberMapper(parameters: GoSlice<GoPtr<Type>>, arguments_: GoSlic
     ? undefined : newTypeMapper(parameters, arguments_);
 }
 
+export function readCallInterfaceApplications(receiver: GoPtr<Checker>, type: GoPtr<Type>):
+  readonly (ResolvedInterfaceCallOccurrence | undefined)[] | undefined {
+  if (type === undefined || (type.flags & TypeFlagsStructuredType) === 0) return undefined;
+  admitNativeChecker(receiver, "work");
+  return Type_AsStructuredType(type)?.callInterfaceApplications;
+}
+
+function declaredInterfaceCallApplications(receiver: GoPtr<Checker>, application: Type, target: Type,
+  owner: InterfaceType, originals: GoSlice<GoPtr<Signature>>, calls: GoSlice<GoPtr<Signature>>,
+  parameters: GoSlice<GoPtr<Type>>, arguments_: GoSlice<GoPtr<Type>>):
+  readonly (ResolvedInterfaceCallOccurrence | undefined)[] | undefined {
+  if (calls.length === 0) return undefined;
+  admitNativeChecker(receiver, "work");
+  const selfParameter = owner.thisType;
+  const localOffset = owner.outerTypeParameterCount;
+  const selfPosition = parameters.length - 1;
+  const ordinaryCount = selfParameter === undefined ? parameters.length : selfPosition;
+  const localCount = ordinaryCount - localOffset;
+  if (localCount < 0 || arguments_.length !== parameters.length) return undefined;
+  let applications: (ResolvedInterfaceCallOccurrence | undefined)[] | undefined;
+  for (let index = 0; index < calls.length; index++) {
+    admitNativeChecker(receiver, "work");
+    const declarationSignature = originals[index];
+    const memberSignature = calls[index];
+    const declaration = declarationSignature?.declaration;
+    const fragment = declaration?.Parent;
+    if (declarationSignature === undefined || memberSignature === undefined ||
+        declaration?.Kind !== KindCallSignature || fragment?.Kind !== KindInterfaceDeclaration) continue;
+    const authored = Node_TypeParameters(fragment) ?? [];
+    if (authored.length !== localCount) continue;
+    let self: Type | undefined;
+    if (selfParameter !== undefined || declarationSignature.thisParameter === undefined) {
+      admitNativeChecker(receiver, "work");
+      if (selfParameter === undefined) {
+        self = application;
+      } else if (parameters[selfPosition] === selfParameter) {
+        self = arguments_[selfPosition];
+      }
+      if (self === undefined || self === receiver!.errorType) continue;
+    }
+    admitNativeChecker(receiver, "retained");
+    const typeArguments: ResolvedInterfaceCallOccurrence["typeArguments"][number][] = [];
+    for (let position = 0; position < ordinaryCount; position++) {
+      admitNativeChecker(receiver, "work");
+      const typeParameter = parameters[position];
+      const symbol = typeParameter?.symbol;
+      const argument = arguments_[position];
+      if (typeParameter === undefined || symbol === undefined || argument === undefined || argument === receiver!.errorType) break;
+      const scope = position < localOffset ? "outer" : "local";
+      const declarations = scope === "outer" ? symbol.Declarations : undefined;
+      const parameterDeclaration = scope === "local" ? authored[position - localOffset]
+        : declarations?.length === 1 ? declarations[0] : undefined;
+      if (parameterDeclaration === undefined || Checker_getSymbolOfDeclaration(receiver, parameterDeclaration) !== symbol) break;
+      admitNativeChecker(receiver, "retained", 2);
+      typeArguments.push({ scope, declaration: parameterDeclaration, typeParameter, argument });
+    }
+    if (typeArguments.length !== ordinaryCount) continue;
+    if (applications === undefined) {
+      admitNativeChecker(receiver, "retained", 1 + calls.length);
+      applications = new Array<ResolvedInterfaceCallOccurrence | undefined>(calls.length);
+    }
+    admitNativeChecker(receiver, "retained");
+    applications[index] = { kind: "selected-interface", declarationSignature, memberSignature, fragment,
+      target, application, typeArguments, self };
+  }
+  return applications;
+}
+
+function appendCallInterfaceApplications(receiver: GoPtr<Checker>, left: StructuredType["callInterfaceApplications"],
+  offset: number, right: StructuredType["callInterfaceApplications"]): StructuredType["callInterfaceApplications"] {
+  if (right === undefined) return left;
+  if (offset === 0) return right;
+  admitNativeChecker(receiver, "work", (left?.length ?? 0) + right.length);
+  admitNativeChecker(receiver, "retained", 1 + offset + right.length);
+  const result: (ResolvedInterfaceCallOccurrence | undefined)[] = left?.slice() ?? [];
+  result.length = offset;
+  for (let index = 0; index < right.length; index++) result.push(right[index]);
+  return result;
+}
+
 function instantiateObjectBaseType(receiver: GoPtr<Checker>, base: GoPtr<Type>, mapper: GoPtr<TypeMapper>, arguments_: GoSlice<GoPtr<Type>>): GoPtr<Type> {
   const thisArgument = LastOrNil(arguments_);
   return thisArgument === undefined ? base
@@ -13414,7 +13496,7 @@ export function Checker_getInstantiatedBaseTypes(receiver: GoPtr<Checker>, type:
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.resolveObjectTypeMembers","kind":"method","status":"implemented","sigHash":"e295384186d7b85ac1b326e2459c86f58c814740c1039d61d603883cce5f62aa","bodyHash":"39e69dc06f5f662afc7b58d6bef95adc28144304768dd09944dba3ce3b201cc1"}
- * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"R5-15–18 retain the actual instantiated member signature owner and declared position before native member cache publication; inherited shared signatures retain their original owner."}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"Retain instantiated member provenance and the selected lexical application at the actual call ordinal; inherit the association alongside the existing native call inventory."}
  *
  * Go source:
  * func (c *Checker) resolveObjectTypeMembers(t *Type, source *Type, typeParameters []*Type, typeArguments []*Type) {
@@ -13476,19 +13558,23 @@ export function Checker_resolveObjectTypeMembers(receiver: GoPtr<Checker>, t: Go
   let indexInfos: GoSlice<GoPtr<IndexInfo>> = [];
   const resolved = Checker_resolveDeclaredMembers(receiver, source);
   const mapper = objectMemberMapper(typeParameters, typeArguments);
+  const originalCalls = resolved!.declaredCallSignatures ?? [];
   if (mapper === undefined) {
     members = resolved!.declaredMembers;
-    callSignatures = resolved!.declaredCallSignatures ?? [];
+    callSignatures = originalCalls;
     constructSignatures = resolved!.declaredConstructSignatures ?? [];
     indexInfos = resolved!.declaredIndexInfos ?? [];
   } else {
     members = Checker_instantiateSymbolTable(receiver, resolved!.declaredMembers, mapper, typeParameters.length === 1);
-    callSignatures = Checker_instantiateSignatures(receiver, resolved!.declaredCallSignatures ?? [], mapper);
+    callSignatures = Checker_instantiateSignatures(receiver, originalCalls, mapper);
     constructSignatures = Checker_instantiateSignatures(receiver, resolved!.declaredConstructSignatures ?? [], mapper);
-    retainInstantiatedSignatureOwners(t!, resolved!.declaredCallSignatures ?? [], callSignatures, "call");
+    retainInstantiatedSignatureOwners(t!, originalCalls, callSignatures, "call");
     retainInstantiatedSignatureOwners(t!, resolved!.declaredConstructSignatures ?? [], constructSignatures, "construct");
     indexInfos = Checker_instantiateIndexInfos(receiver, resolved!.declaredIndexInfos ?? [], mapper);
   }
+  let callInterfaceApplications = declaredInterfaceCallApplications(receiver, t!, source!, resolved!,
+    originalCalls, callSignatures, typeParameters, typeArguments);
+  const structured = Type_AsStructuredType(t)!;
   const baseTypes = Checker_getBaseTypes(receiver, source);
   if (baseTypes.length !== 0) {
     if (mapper === undefined) {
@@ -13498,13 +13584,17 @@ export function Checker_resolveObjectTypeMembers(receiver: GoPtr<Checker>, t: Go
       members = MapClone(members) ?? new globalThis.Map<string, GoPtr<Symbol>>();
     }
     Checker_setStructuredTypeMembers(receiver, t, members, callSignatures, constructSignatures, indexInfos);
+    structured.callInterfaceApplications = callInterfaceApplications;
     t!.objectFlags |= ObjectFlagsUnresolvedMembers;
     for (let index = 0; index < baseTypes.length; index += 1) {
       admitNativeChecker(receiver, "work");
       const baseType = baseTypes[index];
       const instantiatedBaseType = instantiateObjectBaseType(receiver, baseType, mapper, typeArguments);
       members = Checker_addInheritedMembers(receiver, members, Checker_getPropertiesOfType(receiver, instantiatedBaseType));
-      const baseCalls = Checker_getSignaturesOfType(receiver, instantiatedBaseType, SignatureKindCall);
+      const baseCallOwner = Checker_getReducedApparentType(receiver, instantiatedBaseType);
+      const baseCalls = Checker_getSignaturesOfStructuredType(receiver, baseCallOwner, SignatureKindCall);
+      callInterfaceApplications = appendCallInterfaceApplications(receiver, callInterfaceApplications,
+        callSignatures.length, readCallInterfaceApplications(receiver, baseCallOwner));
       const baseConstructs = Checker_getSignaturesOfType(receiver, instantiatedBaseType, SignatureKindConstruct);
       const signatureSlots = callSignatures.length + baseCalls.length + constructSignatures.length + baseConstructs.length;
       admitNativeChecker(receiver, "work", signatureSlots);
@@ -13530,6 +13620,7 @@ export function Checker_resolveObjectTypeMembers(receiver: GoPtr<Checker>, t: Go
     t!.objectFlags &= ~ObjectFlagsUnresolvedMembers;
   }
   Checker_setStructuredTypeMembers(receiver, t, members, callSignatures, constructSignatures, indexInfos);
+  structured.callInterfaceApplications = callInterfaceApplications;
 }
 
 /**
@@ -14730,7 +14821,7 @@ export function Checker_isReadonlyArraySymbol(receiver: GoPtr<Checker>, symbol_:
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.resolveIntersectionTypeMembers","kind":"method","status":"implemented","sigHash":"b426068ee0c989e59c0e455483e8357a76080a456d6bcef221cb4170028c0b2b","bodyHash":"b8526ef58824f570a1399081cda9a22800d02bf6a54ab5be5ca10c3c37cb73f3"}
- * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"R5-16 N2 retains only a genuinely fresh intersection mixin clone's actual owner and source Signature before native cache publication."}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"Retain a fresh intersection mixin clone's actual owner and source signature, and keep each retained native call's lexical application through the same signature append."}
  *
  * Go source:
  * func (c *Checker) resolveIntersectionTypeMembers(t *Type) {
@@ -14768,6 +14859,7 @@ export function Checker_isReadonlyArraySymbol(receiver: GoPtr<Checker>, symbol_:
  */
 export function Checker_resolveIntersectionTypeMembers(receiver: GoPtr<Checker>, t: GoPtr<Type>): void {
   let callSignatures: GoSlice<GoPtr<Signature>> = [];
+  let callInterfaceApplications: (ResolvedInterfaceCallOccurrence | undefined)[] | undefined;
   let constructSignatures: GoSlice<GoPtr<Signature>> = [];
   let indexInfos: GoSlice<GoPtr<IndexInfo>> = [];
   const types = Type_Types(t);
@@ -14786,12 +14878,27 @@ export function Checker_resolveIntersectionTypeMembers(receiver: GoPtr<Checker>,
       }
       constructSignatures = Checker_appendSignatures(receiver, constructSignatures, signatures);
     }
-    callSignatures = Checker_appendSignatures(receiver, callSignatures, Checker_getSignaturesOfType(receiver, type_, SignatureKindCall));
+    const callOwner = Checker_getReducedApparentType(receiver, type_);
+    const calls = Checker_getSignaturesOfStructuredType(receiver, callOwner, SignatureKindCall);
+    const occurrences = readCallInterfaceApplications(receiver, callOwner);
+    callSignatures = appendSignaturesWithOccurrences(receiver, callSignatures, calls,
+      occurrences === undefined ? undefined : (original, position) => {
+        admitNativeChecker(receiver, "work");
+        const occurrence = occurrences[original];
+        if (occurrence === undefined) return;
+        if (callInterfaceApplications === undefined) {
+          admitNativeChecker(receiver, "retained");
+          callInterfaceApplications = [];
+        }
+        admitNativeChecker(receiver, "retained", position + 1 - callInterfaceApplications.length);
+        callInterfaceApplications[position] = occurrence;
+      });
     for (const info of Checker_getIndexInfosOfType(receiver, type_)) {
       indexInfos = Checker_appendIndexInfo(receiver, indexInfos, info, false);
     }
   }
   Checker_setStructuredTypeMembers(receiver, t, undefined as unknown as SymbolTable, callSignatures, constructSignatures, indexInfos);
+  Type_AsStructuredType(t)!.callInterfaceApplications = callInterfaceApplications;
 }
 
 /**

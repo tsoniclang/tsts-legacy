@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { IndexFlagsNone, Type_AsConditionalType } from "../internal/checker/types.js";
 import {
   createCompilerSessionFromFiles,
+  type ResolvedCallInterfaceApplication,
   type SourceFileQueries,
 } from "../index.js";
 import {
@@ -93,6 +94,227 @@ test("a bounded call borrows only the actual completed invocation and original c
   }
   assert.equal(open().source.checker.acquireResolvedCall(actual.node,
     () => assert.fail("a foreign checked call cannot consume the owner account")).kind, "unavailable");
+});
+
+test("applicable interface calls retain the exact authored occurrence through native selection", () => {
+  const source = checkedQueries(`
+    interface Merged<T> { (tag: true, value: T): boolean; }
+    interface Merged<T> { (tag: false, value: T): boolean; }
+    interface Plain { (value: boolean): boolean; }
+    interface Inherited extends Plain {}
+    interface AlsoPlain extends Plain {}
+    interface Diamond extends Inherited, AlsoPlain {}
+    interface Extra { (value: number): number; }
+    type Pair = Plain & Extra;
+    interface Composite extends Pair {}
+    interface Family<T> { (value: T): this; }
+    interface Middle<T> extends Family<T> {}
+    interface Leaf extends Middle<true> {}
+    interface Peer extends Middle<false> {}
+    interface Explicit { (this: void, value: boolean): boolean; }
+    declare const merged: Merged<number>;
+    declare const optional: Merged<number> | undefined;
+    declare const plain: Plain;
+    declare const inherited: Inherited;
+    declare const diamond: Diamond;
+    declare const composite: Composite;
+    declare const leaf: Leaf;
+    declare const peer: Peer;
+    declare const holder: { invoke: Merged<number>; method(value: boolean): boolean };
+    declare const explicit: Explicit;
+    declare function local(value: boolean): boolean;
+    export const result = [
+      merged(true, 0), merged(false, 0), optional?.(false, 0),
+      plain(true), inherited(true), leaf(true), peer(false),
+      holder.invoke(true, 0), holder.method(true), explicit(true), local(true),
+      diamond(true), composite(true), composite(3),
+    ];
+  `, true);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 14);
+  const answers = calls.map(node => {
+    const answer = source.checker.acquireResolvedCall(node, () => null);
+    assert.ok(answer.kind === "complete" && answer.value.kind === "applicable");
+    assert.equal(answer.value.call === node && answer.value.selection.application.invocation === node, true);
+    return answer.value;
+  });
+  const occurrence = (index: number) => {
+    const selection = answers[index]!.selection;
+    const proof: ResolvedCallInterfaceApplication = selection.interfaceApplication;
+    assert.equal(proof.kind, "selected-interface", `call ${index}`);
+    assert.equal(proof.declarationSignature.declaration?.Parent === proof.fragment, true);
+    assert.equal(source.checker.getSignatureFromDeclaration(proof.declarationSignature.declaration) === proof.declarationSignature, true);
+    assert.equal(selection.application.instantiatedSignature.declaration === proof.declarationSignature.declaration, true);
+    return proof;
+  };
+  const first = occurrence(0);
+  const second = occurrence(1);
+  assert.equal(first.fragment !== second.fragment && first.declarationSignature !== second.declarationSignature, true);
+  assert.equal(first.application === second.application && first.application === answers[0]!.selection.callee.type, true);
+  assert.equal(first.target === second.target && first.self === first.application && second.self === first.self, true);
+  assert.equal(first.typeArguments.length, 1);
+  assert.equal(second.typeArguments.length, 1);
+  assert.equal(first.typeArguments[0]!.scope, "local");
+  assert.equal(second.typeArguments[0]!.scope, "local");
+  assert.equal(first.typeArguments[0]!.declaration.Parent === first.fragment, true);
+  assert.equal(second.typeArguments[0]!.declaration.Parent === second.fragment, true);
+  assert.equal(first.typeArguments[0]!.declaration !== second.typeArguments[0]!.declaration, true);
+  assert.equal(first.typeArguments[0]!.argument === second.typeArguments[0]!.argument, true);
+  assert.equal(source.typeShape.isNumberLike(first.typeArguments[0]!.argument), true);
+  assert.equal(occurrence(2) === second && answers[2]!.optionalChain, true);
+  assert.equal(answers[2]!.selection.application.signature !== second.memberSignature, true,
+    "the optional wrapper is not the unwrapped native member");
+  const plain = occurrence(3);
+  assert.equal(occurrence(4) === plain && plain.memberSignature === plain.declarationSignature, true,
+    "inherited uninstantiated signatures keep the same occurrence, not just the same pointer to a signature");
+  assert.equal(plain.application !== answers[4]!.selection.callee.type && plain.self === plain.application, true);
+  for (const [index, literal] of [[5, "true"], [6, "false"]] as const) {
+    const proof = occurrence(index);
+    const answer = answers[index]!;
+    const leaf = answer.selection.callee.type;
+    const middle = source.typeShape.getInstantiatedBaseTypes(leaf)?.[0];
+    const family = source.typeShape.getInstantiatedBaseTypes(middle)?.[0];
+    assert.equal(family !== undefined && proof.application === family, true);
+    assert.equal(proof.self === leaf && proof.self === answer.resultType && proof.self !== proof.application, true);
+    assert.equal(proof.typeArguments.length, 1);
+    assert.equal(source.checker.typeToString(proof.typeArguments[0]!.argument), literal);
+    assert.equal(proof.memberSignature !== proof.declarationSignature, true);
+    assert.equal(answer.selection.application.receiver === undefined, true);
+  }
+  assert.equal(occurrence(5).declarationSignature === occurrence(6).declarationSignature, true);
+  assert.equal(occurrence(5).application !== occurrence(6).application && occurrence(5).self !== occurrence(6).self, true);
+  assert.equal(occurrence(7) === first, true);
+  for (const index of [7, 8]) {
+    const callee = source.ast.as.AsCallExpression(calls[index])?.Expression;
+    const receiver = source.ast.as.AsPropertyAccessExpression(callee)?.Expression;
+    assert.equal(receiver !== undefined && answers[index]!.selection.application.receiver?.expression === receiver, true);
+  }
+  assert.equal(answers[8]!.selection.interfaceApplication.kind, "not-interface");
+  assert.equal(occurrence(9).self === undefined && answers[9]!.selection.application.receiver === undefined, true);
+  assert.equal(answers[10]!.selection.interfaceApplication.kind, "not-interface");
+  assert.equal(answers[10]!.selection.application.receiver === undefined, true);
+  assert.equal(occurrence(11) === plain && occurrence(12) === plain, true);
+  const extra = occurrence(13);
+  assert.equal(extra.fragment !== plain.fragment && source.checker.getTypeSymbol(extra.target)?.Name === "Extra", true);
+});
+
+test("the actual ES5 Boolean call owns lexical Self without a runtime receiver", () => {
+  const session = createCompilerSessionFromFiles({
+    currentDirectory: "/src",
+    rootFiles: ["/src/index.ts"],
+    files: { "/src/index.ts": "export const called = [Boolean(true), Boolean<boolean>(true), Boolean()];" },
+    compilerOptions: { lib: ["es5"], strict: true },
+  });
+  const checked = session.checkSource();
+  assert.deepEqual(checked.diagnostics.map(diagnostic => diagnostic?.code), []);
+  const file = checked.getSourceFile("/src/index.ts");
+  assert.ok(file);
+  const source = checked.getSourceFileQueries(file);
+  const calls = findNodes(file, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 3);
+  const proofs = calls.map(call => {
+    const result = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(result.kind === "complete" && result.value.kind === "applicable");
+    const { application, interfaceApplication } = result.value.selection;
+    assert.equal(interfaceApplication.kind, "selected-interface");
+    assert.equal(application.invocation === call && application.receiver === undefined && application.class === undefined, true);
+    assert.equal(interfaceApplication.self === application.callee.type && interfaceApplication.application === application.callee.type, true);
+    assert.equal(interfaceApplication.declarationSignature.declaration?.Parent === interfaceApplication.fragment, true);
+    assert.equal(source.checker.getTypeSymbol(interfaceApplication.target)?.Name, "BooleanConstructor");
+    assert.equal(interfaceApplication.typeArguments.length, 0);
+    return interfaceApplication;
+  });
+  assert.equal(proofs[0] === proofs[1] && proofs[0] === proofs[2], true);
+});
+
+test("explicit receiver evidence does not erase the enclosing interface's independently mapped Self", () => {
+  const source = checkedQueries(`
+    interface Family<Tag> { <Value>(this: void, tag: Tag, value: Value): this; }
+    interface Leaf extends Family<true> {}
+    declare const selected: Leaf;
+    const specialized = selected<string>;
+    export const direct = selected<string>(true, "direct");
+    export const transformed = specialized(true, "transformed");
+  `, true);
+  const [direct, transformed] = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.ok(direct && transformed);
+  const original = source.checker.acquireResolvedCall(direct, () => null);
+  assert.ok(original.kind === "complete" && original.value.kind === "applicable");
+  const { application, interfaceApplication } = original.value.selection;
+  assert.equal(interfaceApplication.kind, "selected-interface");
+  assert.equal(application.receiver === undefined, true);
+  assert.equal(application.signatureShape.receiver?.declaration?.Parent === interfaceApplication.declarationSignature.declaration, true);
+  assert.equal(source.typeShape.getInstantiatedBaseTypes(application.callee.type)?.[0] === interfaceApplication.application, true);
+  assert.equal(interfaceApplication.self === application.callee.type && interfaceApplication.self === original.value.resultType &&
+    interfaceApplication.self !== interfaceApplication.application, true);
+  const specialization = source.checker.acquireResolvedCall(transformed, () => null);
+  assert.ok(specialization.kind === "complete" && specialization.value.kind === "applicable");
+  assert.equal(specialization.value.selection.interfaceApplication.kind, "unavailable");
+  assert.equal(specialization.value.resultType === original.value.resultType, true);
+});
+
+test("a nested callable interface keeps captured and fragment binders in native order", () => {
+  const source = checkedQueries(`
+    export function enclosing<Outer>(value: Outer) {
+      interface Nested<Local> { (outer: Outer, local: Local): Outer; }
+      return function use(select: Nested<true>) { return select(value, true); };
+    }
+  `);
+  const [call] = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  const answer = source.checker.acquireResolvedCall(call, () => null);
+  assert.ok(answer.kind === "complete" && answer.value.kind === "applicable");
+  const proof = answer.value.selection.interfaceApplication;
+  assert.equal(proof.kind, "selected-interface");
+  assert.deepEqual(proof.typeArguments.map(row => row.scope), ["outer", "local"]);
+  const [outer, local] = proof.typeArguments;
+  assert.equal(outer?.declaration.Parent === proof.fragment.Parent?.Parent, true);
+  assert.equal(outer?.argument === answer.value.resultType, true);
+  assert.equal(local?.declaration.Parent === proof.fragment, true);
+  assert.equal(source.checker.typeToString(local?.argument), "true");
+});
+
+test("bounded selected interface evidence borrows one original receipt and preserves all cuts", () => {
+  const open = () => {
+    const source = checkedQueries(`
+      interface Family<T> { <Method>(value: T, evidence: Method): Method; }
+      interface Owner extends Family<true> {}
+      declare const selected: Owner;
+      export const result = selected<string>(true, "answer");
+    `, true);
+    const [call] = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+    assert.ok(call);
+    return { source, call };
+  };
+  const { source, call } = open();
+  const trace: [string, number][] = [];
+  const first = source.checker.acquireResolvedCall(call, (axis, units) => { trace.push([axis, units]); return null; });
+  assert.ok(first.kind === "complete" && first.value.kind === "applicable");
+  assert.deepEqual(trace, [["work", 1], ["work", 1], ["retained", 1]]);
+  const { interfaceApplication, application } = first.value.selection;
+  assert.equal(interfaceApplication.kind, "selected-interface");
+  assert.equal(interfaceApplication.memberSignature === application.signature, true);
+  assert.equal(interfaceApplication.declarationSignature !== interfaceApplication.memberSignature &&
+    interfaceApplication.memberSignature !== application.instantiatedSignature, true);
+  assert.equal(interfaceApplication.typeArguments.length, 1);
+  assert.equal(application.signatureTypeArguments.length, 1);
+  assert.equal(application.signatureTypeArguments[0]?.typeParameter !== interfaceApplication.typeArguments[0]?.typeParameter, true);
+  const warmTrace: [string, number][] = [];
+  const warm = source.checker.acquireResolvedCall(call, (axis, units) => { warmTrace.push([axis, units]); return null; });
+  assert.equal(warm.kind === "complete" && warm.value === first.value, true);
+  assert.deepEqual(warmTrace, [["work", 1]]);
+  const original = { reason: "interface receipt" };
+  for (let cut = 0; cut < trace.length; cut++) {
+    const trial = open();
+    let reached = 0;
+    const stopped = trial.source.checker.acquireResolvedCall<typeof original>(trial.call, (axis, units) => {
+      assert.deepEqual([axis, units], trace[reached]);
+      return reached++ === cut ? original : null;
+    });
+    assert.equal(stopped.kind === "refused" && stopped.stop === original, true);
+    assert.equal(reached, cut + 1);
+  }
+  assert.equal(open().source.checker.acquireResolvedCall(call, () =>
+    assert.fail("a foreign call must be rejected before its receipt can be read")).kind, "unavailable");
 });
 
 test("bounded call acquisition borrows the originally completed contextual inner call", () => {
@@ -1109,7 +1331,7 @@ test("a synthetic class prototype retains its actual class, never an authored pr
   assert.equal(ast.is.IsPropertyAssignment(checker.getSymbolValueDeclaration(authored.symbol)), true);
 });
 
-function checkedQueries(sourceText: string): SourceFileQueries {
+function checkedQueries(sourceText: string, strictNullChecks?: true): SourceFileQueries {
   const session = createCompilerSessionFromFiles({
     currentDirectory: "/src",
     rootFiles: ["/src/core.d.ts", "/src/index.ts"],
@@ -1117,7 +1339,7 @@ function checkedQueries(sourceText: string): SourceFileQueries {
       "/src/core.d.ts": testCoreDeclarations,
       "/src/index.ts": sourceText,
     },
-    compilerOptions: testNoLibCompilerOptions,
+    compilerOptions: strictNullChecks === undefined ? testNoLibCompilerOptions : { ...testNoLibCompilerOptions, strictNullChecks },
   });
   const checked = session.checkSource();
   assert.equal(checked.diagnostics.length, 0);
