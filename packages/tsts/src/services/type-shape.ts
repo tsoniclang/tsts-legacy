@@ -49,7 +49,7 @@ import {
   Checker_getInstantiatedBaseTypes,
   Checker_resolveStructuredTypeMembers,
 } from "../internal/checker/checker/symbols.js";
-import { Checker_getBaseTypeOfLiteralType, Checker_getElementTypeOfArrayType, Checker_getPropertiesOfObjectType, Checker_iteratePropertiesOfUnionOrIntersectionType, Checker_getReducedApparentType, Checker_GetNonNullableType } from "../internal/checker/checker/types.js";
+import { Checker_getBaseTypeOfLiteralType, Checker_getPropertiesOfObjectType, Checker_iteratePropertiesOfUnionOrIntersectionType, Checker_getReducedApparentType, Checker_GetNonNullableType } from "../internal/checker/checker/types.js";
 import { Checker_isOptionalParameter } from "../internal/checker/utilities.js";
 import { Checker_getSignatureFromDeclaration } from "../internal/checker/checker/signatures.js";
 import {
@@ -129,6 +129,13 @@ export interface TypeReferenceArgumentInfo {
   readonly scope: "outer" | "local";
 }
 
+export interface TypeInterfaceApplicationInfo {
+  readonly source: Type;
+  readonly target: Type;
+  readonly arguments: readonly TypeReferenceArgumentInfo[];
+  readonly nativeArrayReadonly: boolean | null;
+}
+
 export interface TypeConditionalBranch {
   readonly kind: "completed" | "invariant-atom";
   readonly type: Type;
@@ -177,10 +184,18 @@ export interface NativeArrayTypeInfo {
 
 export function readNativeArrayType(checker: Checker, type: Type): NativeArrayTypeInfo | undefined {
   admitNativeChecker(checker, "work");
-  const element = Checker_getElementTypeOfArrayType(checker, type);
+  if ((type.objectFlags & ObjectFlagsReference) === 0) return undefined;
+  const readonly = nativeArrayMode(checker, Type_Target(type));
+  if (readonly === null) return undefined;
+  const element = Checker_GetTypeArguments(checker, type)[0];
   if (element === undefined) return undefined;
   admitNativeChecker(checker, "retained");
-  return Object.freeze({ element, readonly: Type_Target(type) !== checker.globalArrayType });
+  return Object.freeze({ element, readonly });
+}
+
+function nativeArrayMode(checker: Checker, target: GoPtr<Type>): boolean | null {
+  if (target === undefined) return null;
+  return target === checker.globalArrayType ? false : target === checker.globalReadonlyArrayType ? true : null;
 }
 
 interface NativePropertyInventory<Value> {
@@ -293,8 +308,8 @@ export interface TypeShapeQueries {
   readonly getTypeReferenceArgumentInfos: (type: GoPtr<Type>) => readonly TypeReferenceArgumentInfo[] | undefined;
   readonly acquireInterfaceDeclarations: <Stop extends object>(target: GoPtr<Type>, admit: NativeCheckerAdmission<Stop>) =>
     NativeCheckerResult<readonly [Node, ...Node[]], Stop>;
-  readonly acquireInterfaceArguments: <Stop extends object>(type: GoPtr<Type>, target: GoPtr<Type>,
-    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<readonly TypeReferenceArgumentInfo[], Stop>;
+  readonly acquireInterfaceApplication: <Stop extends object>(type: GoPtr<Type>, target: GoPtr<Type>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<TypeInterfaceApplicationInfo, Stop>;
   readonly acquireCompletedTypeArgument: <Stop extends object>(type: GoPtr<Type>, parameter: GoPtr<Type>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<Type, Stop>;
   readonly getInstantiatedBaseTypes: (type: GoPtr<Type>) => readonly Type[] | undefined;
@@ -457,11 +472,11 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
     },
     getTypeReferenceArgumentInfos: (type) => withCheckerForType(program, type, defaultOptions, (checker) => {
       if (type === undefined || checker === undefined || !hasFlags(type, TypeFlagsObject)) return undefined;
-      return referenceArguments(checker, type, Type_Target(type) ?? type);
+      return referenceArguments(checker, type, Type_Target(type) ?? type, false);
     }),
     acquireInterfaceDeclarations: (target, admit) => acquireTypeEvidence(target, admit, interfaceDeclarations),
-    acquireInterfaceArguments: (type, target, admit) => acquireTypeEvidence(type, admit, (checker, source) =>
-      target !== undefined && interfaceTarget(checker, source) === target ? referenceArguments(checker, source, target) : undefined),
+    acquireInterfaceApplication: (type, target, admit) => acquireTypeEvidence(type, admit, (checker, source) =>
+      interfaceApplication(checker, source, target)),
     acquireCompletedTypeArgument: (type, parameter, admit) => {
       if (type === undefined || parameter === undefined || type.checker !== parameter.checker)
         return { kind: "unavailable" };
@@ -554,19 +569,30 @@ function hasFlags(type: GoPtr<Type>, flags: number): boolean {
   return type !== undefined && (type.flags & flags) !== 0;
 }
 
-function referenceArguments(checker: Checker, type: Type, target: Type): readonly TypeReferenceArgumentInfo[] | undefined {
+function interfaceApplication(checker: Checker, source: Type, target: GoPtr<Type>): TypeInterfaceApplicationInfo | undefined {
+  if (target === undefined || interfaceTarget(checker, source) !== target) return undefined;
+  admitNativeChecker(checker, "work");
+  const nativeArrayReadonly = (source.objectFlags & ObjectFlagsReference) === 0 ? null : nativeArrayMode(checker, target);
+  const arguments_ = referenceArguments(checker, source, target, nativeArrayReadonly !== null);
+  if (arguments_ === undefined) return undefined;
+  admitNativeChecker(checker, "retained");
+  return { source, target, arguments: arguments_, nativeArrayReadonly };
+}
+
+function referenceArguments(checker: Checker, type: Type, target: Type, nativeArray: boolean): readonly TypeReferenceArgumentInfo[] | undefined {
   if ((target.objectFlags & ObjectFlagsClassOrInterface) === 0) return undefined;
   const definition = Type_AsInterfaceType(target);
   if (definition === undefined) return undefined;
   const parameters = definition.allTypeParameters;
   const count = Math.max(0, parameters.length - 1);
+  const outer = definition.outerTypeParameterCount;
+  if (nativeArray && (count !== 1 || outer !== 0)) return undefined;
   if ((type.objectFlags & ObjectFlagsReference) === 0) {
-    if (count !== 0 || definition.outerTypeParameterCount !== 0) return undefined;
+    if (count !== 0 || outer !== 0) return undefined;
     admitNativeChecker(checker, "retained");
     return Object.freeze([]);
   }
   const arguments_ = Checker_GetTypeArguments(checker, type);
-  const outer = definition.outerTypeParameterCount;
   if (!Number.isSafeInteger(outer) || outer < 0 || outer > count ||
     arguments_.length < count ||
     arguments_.length > count + (definition.thisType === undefined ? 0 : 1)) return undefined;
