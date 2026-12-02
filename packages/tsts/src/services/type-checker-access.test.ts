@@ -2,6 +2,7 @@ import { elementAccess, propertyAccess } from "./type-checker-test-support.js";
 import { propertyRows, requireApplicableCallInfo } from "./type-checker-test-support.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Background } from "../go/context.js";
 import { Node_Expression, Node_Text, Node_Type } from "../internal/ast/ast.js";
 import { Node_Name } from "../internal/ast/spine.js";
 import { attachExtensionHost, attachExtensionHostToProgram, getExtensionHost } from "../extensions/host.js";
@@ -27,6 +28,8 @@ import {
 } from "../internal/ast/generated/kinds.js";
 import { TypeFlagsNumber, TypeFlagsNumberLiteral, TypeFlagsString, Type_AsUnionOrIntersectionType } from "../internal/checker/types.js";
 import { Checker_GetPropertiesOfType } from "../internal/checker/exports.js";
+import { Checker_getUnionOrIntersectionProperty } from "../internal/checker/checker/symbols.js";
+import { runNativeCheckerAcquisition } from "../internal/checker/resource-admission.js";
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { createTypeCheckerQueries } from "./type-checker.js";
 import { createTypeShapeQueries } from "./type-shape.js";
@@ -963,6 +966,61 @@ test("an acquired union inventory admits only the reached effective property", (
   assert.deepEqual(emptyInventory.value.properties.next(), { kind: "complete", value: null });
 });
 
+test("native composite method installation is atomic in each augmentation cache", () => {
+  const open = () => {
+    const { program, index } = createProgram(`
+      interface Actual<T> { ping(): T; unopened(): never; }
+      interface Extra { extra: boolean; }
+      type Joined = Actual<number> & Extra;
+    `);
+    assertCleanSemanticDiagnostics(program, index);
+    const checker = createTypeCheckerQueries(program, { sourceFile: index });
+    const [joined] = findNodesByKind(index, KindTypeAliasDeclaration);
+    const type = checker.getTypeFromTypeNode(Node_Type(joined))?.type;
+    const owner = type?.checker;
+    const native = type === undefined ? undefined : Type_AsUnionOrIntersectionType(type);
+    assert.ok(type && owner && native);
+    assert.equal(native.propertyCache?.has("ping") === true || native.propertyCacheWithoutFunctionPropertyAugment?.has("ping") === true, false);
+    return { type, owner, native };
+  };
+  const stop = { kind: "original composite property stop" };
+  for (const firstSkip of [false, true]) {
+    const complete = open();
+    const spent = { work: 0, retained: 0 };
+    const result = runNativeCheckerAcquisition(complete.owner, Background(), (cost, units) => {
+      spent[cost] += units;
+      return null;
+    }, () => assert.fail("Successful native acquisition cannot terminate a checker."), () =>
+      Checker_getUnionOrIntersectionProperty(complete.owner, complete.type, "ping", firstSkip));
+    assert.ok(result.kind === "complete" && result.value !== undefined);
+    assert.ok(spent.work > 0 && spent.retained > 0);
+    const normalBefore = complete.native.propertyCache?.get("ping");
+    assert.ok(normalBefore !== undefined && "methodAnchor" in normalBefore);
+    assert.equal(normalBefore.property === result.value && normalBefore.methodAnchor.symbol?.Name === "Actual", true);
+    const nonAugmentedBefore = complete.native.propertyCacheWithoutFunctionPropertyAugment?.get("ping");
+    assert.equal(nonAugmentedBefore === (firstSkip ? normalBefore : undefined), true);
+    const second = Checker_getUnionOrIntersectionProperty(complete.owner, complete.type, "ping", !firstSkip);
+    assert.equal(second === result.value, true);
+    assert.equal(complete.native.propertyCache?.get("ping") === normalBefore, true);
+    const withoutAugment = complete.native.propertyCacheWithoutFunctionPropertyAugment?.get("ping");
+    assert.ok(withoutAugment !== undefined && "methodAnchor" in withoutAugment);
+    assert.equal(withoutAugment.property === second && withoutAugment.methodAnchor === normalBefore.methodAnchor, true);
+    assert.equal(complete.native.propertyCache?.has("unopened") === true ||
+      complete.native.propertyCacheWithoutFunctionPropertyAugment?.has("unopened") === true, false);
+    for (const resource of ["work", "retained"] as const) {
+      const cold = open();
+      let cumulative = 0;
+      const refused = runNativeCheckerAcquisition(cold.owner, Background(), (cost, units) => {
+        if (cost === resource) cumulative += units;
+        return cumulative >= spent[resource] ? stop : null;
+      }, () => {}, () => Checker_getUnionOrIntersectionProperty(cold.owner, cold.type, "ping", firstSkip));
+      assert.equal(refused.kind === "refused" && refused.stop === stop, true, `${firstSkip}/${resource}`);
+      assert.equal(cold.native.propertyCache?.has("ping") === true ||
+        cold.native.propertyCacheWithoutFunctionPropertyAugment?.has("ping") === true, false, `${firstSkip}/${resource}`);
+    }
+  }
+});
+
 for (const width of [64, 512]) test(`wide native property inventory leaves ${width - 1} unreached values untouched`, context => {
   const open = (width: number, selected: boolean) => {
     const fields = Array.from({ length: width }, (_, index) => `field${index}: T;`).join(" ");
@@ -986,7 +1044,10 @@ for (const width of [64, 512]) test(`wide native property inventory leaves ${wid
   const native = Type_AsUnionOrIntersectionType(cold.type);
   assert.ok(native);
   const completedValues = () => [...(native.propertyCache?.entries() ?? [])]
-    .filter(([, symbol]) => LinkStore_TryGet(cold.owner.valueSymbolLinks, symbol)?.resolvedType !== undefined).map(([name]) => name);
+    .filter(([, row]) => {
+      const symbol = "property" in row ? row.property : row;
+      return LinkStore_TryGet(cold.owner.valueSymbolLinks, symbol)?.resolvedType !== undefined;
+    }).map(([name]) => name);
   assert.deepEqual(completedValues(), []);
   const header = { work: 0, retained: 0 };
   const row = { work: 0, retained: 0 };

@@ -217,8 +217,8 @@ function emptyUnionOrIntersectionData(types: GoSlice<GoPtr<Type>>): UnionOrInter
   const data = emptyStructuredData() as unknown as UnionOrIntersectionType & MutableEmbedded<StructuredType>;
   data.__tsgoEmbedded0 = data as unknown as StructuredType;
   data.types = types;
-  data.propertyCache = goNilMap<string, GoPtr<Symbol>>();
-  data.propertyCacheWithoutFunctionPropertyAugment = goNilMap<string, GoPtr<Symbol>>();
+  data.propertyCache = goNilMap();
+  data.propertyCacheWithoutFunctionPropertyAugment = goNilMap();
   data.resolvedProperties = undefined as unknown as GoSlice<GoPtr<Symbol>>;
   return data;
 }

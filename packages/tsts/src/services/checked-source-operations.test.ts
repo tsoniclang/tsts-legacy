@@ -347,6 +347,94 @@ test("optional method accesses borrow their own accepted declaration, not an equ
   }
 });
 
+test("composite named calls keep only the actual congruent declaring application", () => {
+  const source = checkedQueries(`
+    interface Actual<First, Result> {
+      produce(value: First): Result;
+      ping(): boolean;
+      own(): this;
+    }
+    interface Extra { extra: boolean; }
+    interface Other { other: boolean; }
+    interface Uniform { ping(): boolean; }
+    type Joined = Actual<number, string> & Extra;
+    interface JoinedDerived extends Joined {}
+    type UniformJoined = Uniform & Extra;
+    type Congruent = UniformJoined | (Uniform & Other);
+    type Ambiguous = Joined | (Actual<string, number> & Other);
+    type DifferentSelf = Joined | (Actual<number, string> & Other);
+    type Crossed = Actual<string, number> & Extra;
+    declare const joined: Joined;
+    declare const derived: JoinedDerived;
+    declare const uniform: UniformJoined;
+    declare const congruent: Congruent;
+    declare const ambiguous: Ambiguous;
+    declare const crossed: Crossed;
+    declare const differentSelf: DifferentSelf;
+    export const results = [
+      joined.produce(1), derived["produce"](1), derived.own(), joined.ping(),
+      uniform.ping(), congruent.ping(), ambiguous.ping(), crossed.ping(), differentSelf.ping(),
+    ];
+  `, true);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 9);
+  const answers = calls.map((call, index) => {
+    const result = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(result.kind === "complete" && result.value.kind === "applicable", String(index));
+    assert.equal(result.value.selection.application.invocation === call, true, String(index));
+    return result.value;
+  });
+  assert.deepEqual(answers.map(answer => answer.selection.interfaceApplication.kind), [
+    "selected-interface", "selected-interface", "selected-interface", "selected-interface",
+    "selected-interface", "selected-interface", "unavailable", "selected-interface", "unavailable",
+  ]);
+  const selected = (index: number) => {
+    const { interfaceApplication: proof, application, calleeAccess } = answers[index]!.selection;
+    assert.equal(proof.kind, "selected-interface", String(index));
+    const receiver = application.receiver;
+    assert.ok(receiver !== undefined && receiver === calleeAccess?.receiver, String(index));
+    const declaration = proof.declarationSignature.declaration;
+    assert.equal(proof.fragment === declaration?.Parent &&
+      source.checker.getSignatureFromDeclaration(declaration) === proof.declarationSignature &&
+      proof.memberSignature.declaration === declaration, true, String(index));
+    assert.equal(proof.typeArguments.every(binding => binding.scope === "local" &&
+      binding.declaration.Parent === proof.fragment), true, String(index));
+    return { proof, receiver };
+  };
+  const direct = selected(0);
+  const directOwner = source.typeShape.getUnionOrIntersectionTypes(source.typeShape.getApparentType(direct.receiver.type))
+    .find(type => source.typeShape.getTypeReferenceTarget(type) === direct.proof.target);
+  assert.equal(directOwner !== undefined, true, "the apparent intersection retains the actual declared target");
+  assert.equal(direct.proof.application === directOwner, true, "direct application is the exact apparent constituent");
+  assert.equal(direct.proof.application !== direct.receiver.type, true, "lexical application is not the runtime receiver");
+  const directArguments = source.typeShape.getTypeArguments(directOwner);
+  const directSelf = directArguments.length === 3 ? directArguments[2] : directOwner;
+  assert.equal(directSelf !== undefined && direct.proof.self === directSelf, true, "direct Self is the exact native mapping");
+  const inherited = selected(1);
+  const retainedBase = source.typeShape.getInstantiatedBaseTypes(inherited.receiver.type)?.[0];
+  const inheritedOwner = source.typeShape.getUnionOrIntersectionTypes(retainedBase)
+    .find(type => source.typeShape.getTypeReferenceTarget(type) === inherited.proof.target);
+  assert.equal(inheritedOwner !== undefined && inherited.proof.application === inheritedOwner, true, "the inherited application is the exact base constituent");
+  assert.equal(inherited.proof.application !== direct.proof.application && inherited.proof.self === inherited.receiver.type, true, "the inherited application has independently mapped Self");
+  assert.equal(answers[1]!.selection.calleeAccess?.kind, "element");
+  const own = selected(2);
+  assert.equal(own.proof.application === inheritedOwner && own.proof.self === answers[2]!.resultType &&
+    own.proof.self === own.receiver.type && own.proof.self !== own.proof.application, true);
+  assert.equal(direct.proof.declarationSignature === inherited.proof.declarationSignature &&
+    answers[0]!.resultType === answers[1]!.resultType, true);
+  assert.deepEqual(inherited.proof.typeArguments.map(binding => source.checker.typeToString(binding.argument)), ["number", "string"]);
+  const joined = selected(3);
+  const uniform = selected(4);
+  const congruent = selected(5);
+  const crossed = selected(7);
+  assert.equal(congruent.proof.application === uniform.proof.application && congruent.proof.self === uniform.proof.self &&
+    congruent.proof.declarationSignature === uniform.proof.declarationSignature, true);
+  assert.equal(crossed.proof.declarationSignature === joined.proof.declarationSignature &&
+    crossed.proof.application !== joined.proof.application && crossed.receiver.expression !== joined.receiver.expression, true);
+  assert.deepEqual(crossed.proof.typeArguments.map(binding => source.checker.typeToString(binding.argument)), ["string", "number"]);
+  assert.equal([4, 5, 6, 7, 8].every(index => answers[index]!.resultType === answers[3]!.resultType), true);
+});
+
 test("the actual ES5 Boolean call owns lexical Self without a runtime receiver", () => {
   const session = createCompilerSessionFromFiles({
     currentDirectory: "/src",
