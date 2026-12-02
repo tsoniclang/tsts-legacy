@@ -198,6 +198,155 @@ test("applicable interface calls retain the exact authored occurrence through na
   assert.equal(extra.fragment !== plain.fragment && source.checker.getTypeSymbol(extra.target)?.Name === "Extra", true);
 });
 
+test("a named interface call keeps the winning fragment, application and receiver independently", () => {
+  const source = checkedQueries(`
+    interface Maker<First, Result> { produce(tag: boolean, value: First): Result[]; }
+    interface Maker<First, Result> { produce(tag: true, value: First): Result[]; own<Value>(this: unknown, value: Value): this; }
+    interface Middle<T> extends Maker<T, readonly [T, T]> {}
+    interface Leaf<T> extends Middle<T> {}
+    interface Shadow<T> extends Middle<T> { produce(tag: boolean, value: T): (readonly [T, T])[]; }
+    interface Call<T> { (value: T): boolean; }
+    interface Holder<T> { invoke: Call<T>; }
+    declare const direct: Maker<number, string>;
+    declare const leaf: Leaf<number>;
+    declare const twin: Leaf<number>;
+    declare const maybe: Leaf<number> | undefined;
+    declare const shadow: Shadow<number>;
+    declare const holder: Holder<number>;
+    const detached = leaf.produce;
+    export const results = [
+      direct.produce(true, 0), direct.produce(false, 0),
+      leaf.produce(true, 0), twin["produce"](true, 0), maybe?.produce(false, 0),
+      leaf.own<string>("proof"), shadow.produce(true, 0), holder.invoke(0), detached(true, 0),
+    ];
+  `, true);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 9);
+  const answers = calls.map(call => {
+    const answer = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(answer.kind === "complete" && answer.value.kind === "applicable");
+    assert.equal(answer.value.selection.application.invocation === call, true);
+    return answer.value;
+  });
+  const named = (index: number) => {
+    const answer = answers[index]!;
+    const { application, calleeAccess, interfaceApplication: proof } = answer.selection;
+    assert.equal(proof.kind, "selected-interface", `named call ${index}`);
+    if (calleeAccess === undefined) assert.fail("Named selection must keep its original checked access.");
+    assert.equal(calleeAccess.receiver === application.receiver, true);
+    const declaration = proof.declarationSignature.declaration;
+    assert.equal(source.ast.kindName(declaration) === "KindMethodSignature" && declaration?.Parent === proof.fragment, true);
+    assert.equal(source.checker.getSignatureFromDeclaration(declaration) === proof.declarationSignature, true);
+    assert.equal(application.instantiatedSignature.declaration === declaration, true);
+    assert.equal(proof.typeArguments.every(row => row.scope === "local" && row.declaration.Parent === proof.fragment), true);
+    return { answer, proof, receiver: calleeAccess.receiver };
+  };
+  const first = named(0);
+  const second = named(1);
+  assert.equal(first.proof.fragment !== second.proof.fragment && first.proof.target === second.proof.target, true);
+  assert.equal(first.proof.application === second.proof.application && first.proof.application === first.receiver.type, true);
+  assert.equal(first.proof.self === first.proof.application, true);
+  assert.deepEqual(first.proof.typeArguments.map(row => source.checker.typeToString(row.argument)), ["number", "string"]);
+  if (first.answer.declarationOrder.kind !== "available" || second.answer.declarationOrder.kind !== "available")
+    assert.fail("Both authored overloads are retained in original order.");
+  assert.equal(first.answer.declarationOrder.signatures[1] === first.proof.memberSignature &&
+    second.answer.declarationOrder.signatures[0] === second.proof.memberSignature, true);
+  const inherited = named(2);
+  const equivalent = named(3);
+  assert.equal(equivalent.answer.selection.calleeAccess?.kind, "element");
+  assert.equal(inherited.answer.resultType === equivalent.answer.resultType &&
+    inherited.proof.memberSignature === equivalent.proof.memberSignature &&
+    inherited.receiver.expression !== equivalent.receiver.expression, true);
+  assert.equal(inherited.proof.fragment === first.proof.fragment, true);
+  const middle = source.typeShape.getInstantiatedBaseTypes(inherited.receiver.type)?.[0];
+  const maker = source.typeShape.getInstantiatedBaseTypes(middle)?.[0];
+  assert.equal(maker !== undefined && maker === inherited.proof.application && inherited.proof.self === inherited.receiver.type, true);
+  assert.equal(inherited.proof.self !== inherited.proof.application, true);
+  assert.deepEqual(inherited.proof.typeArguments.map(row => source.checker.typeToString(row.argument)),
+    ["number", "readonly [number, number]"]);
+  const optional = named(4);
+  assert.equal(optional.answer.optionalChain && optional.proof.fragment === second.proof.fragment &&
+    optional.answer.selection.application.signature !== optional.proof.memberSignature, true);
+  const explicit = named(5);
+  assert.equal(explicit.proof.application === maker && explicit.proof.self === explicit.answer.resultType &&
+    explicit.proof.self === explicit.receiver.type &&
+    explicit.answer.selection.application.signatureShape.receiver?.declaration?.Parent === explicit.proof.declarationSignature.declaration, true);
+  const generic = explicit.answer.selection.application.signatureTypeArguments;
+  assert.equal(generic.length, 1);
+  assert.equal(explicit.proof.typeArguments.every(row => row.typeParameter !== generic[0]!.typeParameter), true);
+  assert.equal(source.checker.typeToString(generic[0]?.checkedArgument), "string");
+  const shadow = named(6);
+  assert.equal(shadow.proof.target !== inherited.proof.target && shadow.proof.application === shadow.receiver.type &&
+    shadow.answer.resultType === inherited.answer.resultType, true);
+  const property = answers[7]!.selection.interfaceApplication;
+  assert.equal(property.kind, "selected-interface");
+  assert.equal(source.ast.kindName(property.declarationSignature.declaration), "KindCallSignature");
+  assert.equal(property.application === answers[7]!.selection.callee.type &&
+    property.application !== answers[7]!.selection.application.receiver?.type, true);
+  assert.equal(answers[8]!.selection.interfaceApplication.kind, "unavailable");
+});
+
+test("reused named signatures keep the actual first inherited member owner", () => {
+  const source = checkedQueries(`
+    interface Family<Tag> { ping(): boolean; }
+    interface Left extends Family<true> {}
+    interface Right extends Family<false> {}
+    interface LeftFirst extends Left, Right {}
+    interface RightFirst extends Right, Left {}
+    declare const family: Family<boolean>;
+    declare const left: LeftFirst;
+    declare const right: RightFirst;
+    export const result = [family.ping(), left.ping(), right.ping()];
+  `, true);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  const proofs = calls.map((call, index) => {
+    const answer = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(answer.kind === "complete" && answer.value.kind === "applicable");
+    const proof = answer.value.selection.interfaceApplication;
+    assert.equal(proof.kind, "selected-interface", `inherited call ${index}`);
+    const receiver = answer.value.selection.application.receiver?.type;
+    assert.ok(receiver);
+    const base = source.typeShape.getInstantiatedBaseTypes(receiver)?.[0];
+    assert.equal(proof.application === (index === 0 ? receiver : source.typeShape.getInstantiatedBaseTypes(base)?.[0]), true);
+    assert.equal(source.checker.typeToString(proof.typeArguments[0]?.argument), ["boolean", "true", "false"][index]);
+    return proof;
+  });
+  assert.equal(proofs[1]?.declarationSignature === proofs[2]?.declarationSignature &&
+    proofs[1]?.application !== proofs[2]?.application, true);
+});
+
+test("optional method accesses borrow their own accepted declaration, not an equal callable", () => {
+  const source = checkedQueries(`
+    interface Maker<Tag> { ping?(): boolean; }
+    interface Left extends Maker<true> {}
+    interface Right extends Maker<false> {}
+    class Native { ping(): boolean { return true; } }
+    interface Mixed extends Native { flag: boolean; }
+    declare const left: Left;
+    declare const maybe: Right | undefined;
+    declare const mixed: Mixed;
+    declare const unsettled: Left | Right;
+    const detached = left.ping;
+    export const result = [(left.ping)?.(), maybe?.["ping"]?.(), mixed.ping(), unsettled.ping?.(), detached?.()];
+  `, true);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 5);
+  const kinds = ["selected-interface", "selected-interface", "not-interface", "unavailable", "unavailable"];
+  for (const [index, call] of calls.entries()) {
+    const answer = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(answer.kind === "complete" && answer.value.kind === "applicable", String(index));
+    const { application, calleeAccess, interfaceApplication } = answer.value.selection;
+    assert.equal(interfaceApplication.kind, kinds[index], String(index));
+    if (interfaceApplication.kind !== "selected-interface") continue;
+    const runtimeReceiver = application.receiver;
+    assert.ok(runtimeReceiver && runtimeReceiver === calleeAccess?.receiver);
+    assert.equal(interfaceApplication.application === source.typeShape.getInstantiatedBaseTypes(runtimeReceiver.type)?.[0], true);
+    assert.equal(interfaceApplication.self === runtimeReceiver.type, true);
+    assert.equal(source.checker.typeToString(interfaceApplication.typeArguments[0]?.argument), index === 0 ? "true" : "false");
+    assert.equal(application.signature === interfaceApplication.memberSignature, false);
+  }
+});
+
 test("the actual ES5 Boolean call owns lexical Self without a runtime receiver", () => {
   const session = createCompilerSessionFromFiles({
     currentDirectory: "/src",
