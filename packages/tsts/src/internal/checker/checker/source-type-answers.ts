@@ -113,6 +113,14 @@ export function retainDirectErrorSource(checker: Checker, result: Node, cause: D
   links.resolutionFailure = cause;
 }
 
+export function retainHeritageFailure(checker: Checker, operand: Node, cause: Diagnostic | undefined): void {
+  if (cause === undefined) return;
+  admitNativeChecker(checker, "retained");
+  const links = LinkStore_Get(checker.typeNodeLinks, operand)!;
+  links.declarationFailure = cause;
+  delete links.resolvedTypeSource;
+}
+
 export function completedCallErrorAnswer(checker: Checker, node: Node | undefined,
   admits: CheckerDiagnosticMembership | undefined): SourceTypeAnswer | undefined {
   if (node?.Kind !== KindCallExpression) return undefined;

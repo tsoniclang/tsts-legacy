@@ -18,6 +18,42 @@ import { Node_Arguments, Node_Expression, Node_Type, SourceFile_Text } from "../
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Diagnostic_End, Diagnostic_Pos, type Diagnostic } from "../internal/ast/diagnostic.js";
 
+test("heritage annotations retain their exact native base-check errors, not the fallback type", () => {
+  const fileName = "/heritage/source.ts";
+  const text = "class Good {}\nclass Valid extends Good {}\nclass Unresolved extends Missing {}\n" +
+    "const primitive: boolean = true;\nclass Invalid extends primitive {}\nconst unrelated = Missing;";
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/heritage", includeBundledLibraries: false,
+    files: { "/heritage/core.d.ts": testCoreDeclarations, [fileName]: text },
+    compilerOptions: { ...testNoLibCompilerOptions, strict: true } });
+  const checked = session.checkSource();
+  const sourceFile = checked.getSourceFile(fileName);
+  assert.ok(sourceFile);
+  const { ast, checker } = checked.getSourceFileQueries(sourceFile);
+  const [valid, unresolved, invalid] = findNodes(sourceFile, ast.children, node => ast.kindName(node) === "KindExpressionWithTypeArguments");
+  assert.ok(valid && unresolved && invalid);
+  const diagnostics = checked.diagnostics.flatMap(root => {
+    assert.ok(root);
+    return getDiagnosticRunMembers(root);
+  });
+  const expected = [
+    diagnostics.find(row => row.code === 2304 && Diagnostic_Pos(row) === text.indexOf("Missing")),
+    diagnostics.find(row => row.code === 2507 && Diagnostic_Pos(row) === text.indexOf("primitive {}")),
+  ];
+  assert.ok(expected[0] && expected[1]);
+  assert.deepEqual(checker.getTypeFromTypeNode(valid)?.causes, []);
+  for (const [position, node] of [unresolved, invalid].entries()) {
+    const request = { kind: "annotation", node } as const;
+    const answer = checker.getTypeFromTypeNode(node);
+    assert.equal(answer?.causes.length, 1);
+    assert.equal(answer?.causes[0] === expected[position], true);
+    const refusal = { resource: "heritage" };
+    const cut = checker.acquireSourceType(request, () => refusal);
+    assert.equal(cut.kind === "refused" && cut.stop === refusal, true);
+    const ready = checker.acquireSourceType(request, () => null);
+    assert.equal(ready.kind === "complete" && ready.value.causes[0] === expected[position], true);
+  }
+});
+
 test("bounded storage settles original wrapper evidence before completing the shared occurrence cache", () => {
   const open = () => {
     const session = createCompilerSessionFromFiles({ currentDirectory: "/storage", includeBundledLibraries: false,
