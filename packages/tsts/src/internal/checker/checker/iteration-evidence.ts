@@ -50,6 +50,7 @@ export type ExtensionSelectedIterationProtocol =
 
 export interface CheckedIteratorCall {
   readonly receiverType: Type;
+  readonly declaringApplication: Type | null;
   readonly symbol: Symbol;
   readonly memberDeclaration: Node;
   readonly declaration: Node;

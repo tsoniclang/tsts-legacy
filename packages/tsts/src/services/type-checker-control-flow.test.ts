@@ -10,7 +10,7 @@ import {
 } from "../internal/ast/generated/kinds.js";
 import { AsForInOrOfStatement } from "../internal/ast/generated/casts.js";
 import { Node_Expression } from "../internal/ast/ast.js";
-import { TypeFlagsBoolean, TypeFlagsNumberLike, TypeFlagsString } from "../internal/checker/types.js";
+import { Type_Target, TypeFlagsBoolean, TypeFlagsNumberLike, TypeFlagsString } from "../internal/checker/types.js";
 import { createAstReader } from "./ast-reader.js";
 import { createTypeCheckerQueries } from "./type-checker.js";
 import {
@@ -188,6 +188,16 @@ test("synchronous iteration cuts keep the original stop and never reopen the che
     assert.equal(complete.value.mechanism.kind, "synchronous-iterator-protocol");
     assert.equal(complete.value.mechanism.execution.kind, "selected");
     assert.equal(complete.value.mechanism.execution.close.kind, "optional", "the declared array iterator's return is optional");
+    const { acquire, next, close } = complete.value.mechanism.execution;
+    assert.equal(acquire.declaringApplication === acquire.receiverType, true);
+    for (const inherited of [next, close.call]) {
+      const lexical = inherited.declaringApplication;
+      assert.ok(lexical !== null);
+      assert.equal(lexical === inherited.receiverType, false);
+      assert.ok(inherited.declaration.Parent !== undefined);
+      const target = Type_Target(lexical) ?? lexical;
+      assert.equal(target.symbol?.Declarations?.includes(inherited.declaration.Parent), true);
+    }
     assert.ok(measured.work > 2 && measured.retained > 1);
     const freshView = createTypeCheckerQueries(program, { sourceFile: index });
     let warmWork = 0;
