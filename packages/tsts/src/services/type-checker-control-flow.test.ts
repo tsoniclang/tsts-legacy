@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   KindComputedPropertyName,
+  KindForOfStatement,
   KindFunctionDeclaration,
   KindMethodDeclaration,
   KindVariableDeclaration,
   KindYieldExpression,
 } from "../internal/ast/generated/kinds.js";
+import { AsForInOrOfStatement } from "../internal/ast/generated/casts.js";
+import { Node_Expression } from "../internal/ast/ast.js";
 import { TypeFlagsBoolean, TypeFlagsNumberLike, TypeFlagsString } from "../internal/checker/types.js";
 import { createAstReader } from "./ast-reader.js";
 import { createTypeCheckerQueries } from "./type-checker.js";
@@ -28,6 +31,220 @@ const disposalGlobals = `
     [Symbol.asyncDispose](): PromiseLike<void>;
   }
 `;
+
+test("paid synchronous iteration retains the exact acquire, next, result arms and close", () => {
+  const { program, index } = createProgram(`
+    interface Item { done?: false; value: number }
+    interface Completed { done: true; value: string }
+    interface Next { next(): Item | Completed }
+    interface Closed extends Next { return(): Completed }
+    interface MayClose extends Next { return?(): Completed }
+    interface Ambiguous extends Next {
+      return(value?: string): Completed;
+      return(value?: number): Completed;
+    }
+    interface Stream<Cursor> { [Symbol.iterator](): Cursor }
+    declare const absent: Stream<Next>;
+    declare const required: Stream<Closed>;
+    declare const optional: Stream<MayClose>;
+    declare const ambiguous: Stream<Ambiguous>;
+    declare const peer: Stream<Next>;
+    for (const value of absent) { value; }
+    for (const value of required) { value; }
+    for (const value of optional) { value; }
+    for (const value of ambiguous) { value; }
+    for (const value of peer) { value; }
+  `, { noLib: false });
+  const statements = findNodesByKind(index, KindForOfStatement);
+  assert.equal(statements.length, 5);
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  assert.equal("getResolvedIterationInfo" in queries, false, "iteration has no unmetered entry point");
+  const first = statements[0]!;
+  assert.equal(queries.acquireResolvedIteration(first, () => null).kind, "unavailable",
+    "a parsed loop is not a completed checked RHS");
+  assertCleanSemanticDiagnostics(program, index);
+
+  const cases = ["none", "required", "optional", "unavailable", "none"] as const;
+  const complete = cases.map((expected, ordinal) => {
+    const statement = statements[ordinal]!;
+    const result = queries.acquireResolvedIteration(statement, () => null);
+    assert.equal(result.kind, "complete", expected);
+    const selection = result.value;
+    assert.equal(selection.iterationKind, "for-of", expected);
+    assert.equal(selection.subject.node === statement, true, expected);
+    assert.equal(selection.subject.expression === Node_Expression(statement), true, expected);
+    assert.equal(selection.mechanism.kind, "synchronous-iterator-protocol", expected);
+    const execution = selection.mechanism.execution;
+    if (expected === "unavailable") {
+      assert.equal(execution.kind, "unavailable");
+      assert.equal(execution.role, "close");
+      return selection;
+    }
+    assert.equal(execution.kind, "selected", expected);
+    assert.equal(execution.close.kind, expected);
+    assert.equal(execution.acquire.receiverType === selection.sourceIterableType, true, expected);
+    assert.equal(execution.next.receiverType === execution.acquire.resultType, true, expected);
+    for (const call of [execution.acquire, execution.next]) {
+      assert.equal(queries.getSignatureDeclaration(call.signature) === call.declaration, true, expected);
+      assert.equal(queries.getInvocationReturnTypeOfSignature(call.signature) === call.resultType, true, expected);
+      assert.equal(queries.getSymbolDeclarations(call.symbol).includes(call.memberDeclaration), true, expected);
+    }
+    if (execution.close.kind !== "none") {
+      const close = execution.close.call;
+      assert.equal(close.receiverType === execution.acquire.resultType, true, expected);
+      assert.equal(queries.getPropertyOfType(close.receiverType, "return") === close.symbol, true, expected);
+      assert.equal(queries.getSignatureDeclaration(close.signature) === close.declaration, true, expected);
+    }
+    assert.equal(execution.resultArms.length, 2, expected);
+    const item = execution.resultArms.find(arm => arm.value !== null);
+    const completed = execution.resultArms.find(arm => arm.mayComplete);
+    assert.ok(item !== undefined && item.value !== null && completed !== undefined, expected);
+    assert.equal(item.mayComplete, false, expected);
+    assert.equal(completed.value === null, true, "the terminal value is not the loop element");
+    assert.equal(item.done.kind, "read", expected);
+    assert.equal(completed.done.kind, "read", expected);
+    assert.equal(item.done.optional, true, expected);
+    assert.equal(completed.done.optional, false, expected);
+    assert.equal(item.done.member.symbol === queries.getPropertyOfType(item.type, "done"), true, expected);
+    assert.equal(completed.done.member.symbol === queries.getPropertyOfType(completed.type, "done"), true, expected);
+    assert.equal(item.value.symbol === queries.getPropertyOfType(item.type, "value"), true, expected);
+    assert.equal(item.value.type === selection.sourceElementType, true, expected);
+    const borrower = createTypeCheckerQueries(program, { sourceFile: index });
+    const repeated = borrower.acquireResolvedIteration(statement, cost => {
+      assert.equal(cost, "work", "borrowing the completed checker receipt must not allocate");
+      return null;
+    });
+    assert.equal(repeated.kind === "complete" && repeated.value === selection, true, expected);
+    return selection;
+  });
+  assert.equal(complete[0]?.sourceIterableType === complete[4]?.sourceIterableType, true);
+  assert.equal(complete[0]?.subject.node === complete[4]?.subject.node, false);
+  assert.equal(complete[0] === complete[4], false);
+  assert.equal(queries.acquireResolvedIteration({ ...first }, () => null).kind, "unavailable",
+    "an equal same-file node does not own the checked RHS");
+});
+
+test("synchronous iteration cuts keep the original stop and never reopen the checked RHS", () => {
+  function checkedLoop() {
+    const { program, index } = createProgram(`
+      declare const values: readonly boolean[];
+      for (const value of values) { value; }
+    `, { noLib: false });
+    assertCleanSemanticDiagnostics(program, index);
+    const statement = findNodesByKind(index, KindForOfStatement)[0]!;
+    return { program, index, statement, queries: createTypeCheckerQueries(program, { sourceFile: index }) };
+  }
+  const { program, index, statement, queries } = checkedLoop();
+  const expression = Node_Expression(statement);
+  const data = AsForInOrOfStatement(statement)!;
+  const original = Object.getOwnPropertyDescriptor(data, "Expression")!;
+  const stop = { original: true };
+  let reads = 0;
+  let kindReads = 0;
+  let parentReads = 0;
+  const originalKind = Object.getOwnPropertyDescriptor(statement, "Kind")!;
+  const originalParent = Object.getOwnPropertyDescriptor(statement, "Parent")!;
+  const parent = statement.Parent;
+  Object.defineProperty(data, "Expression", {
+    configurable: true,
+    get() {
+      reads += 1;
+      return expression;
+    },
+  });
+  Object.defineProperty(statement, "Kind", {
+    configurable: true,
+    get() {
+      kindReads += 1;
+      return KindForOfStatement;
+    },
+  });
+  Object.defineProperty(statement, "Parent", {
+    configurable: true,
+    get() {
+      parentReads += 1;
+      return parent;
+    },
+  });
+  try {
+    const first = queries.acquireResolvedIteration(statement, () => stop);
+    assert.equal(first.kind === "refused" && first.stop === stop, true);
+    assert.deepEqual([kindReads, parentReads], [0, 0]);
+    let workLeft = 1;
+    const beforeParent = queries.acquireResolvedIteration(statement, (_cost, units) => {
+      workLeft -= units;
+      return workLeft < 0 ? stop : null;
+    });
+    assert.equal(beforeParent.kind === "refused" && beforeParent.stop === stop, true);
+    assert.deepEqual([kindReads, parentReads], [1, 0]);
+    const measured = { work: 0, retained: 0 };
+    const complete = queries.acquireResolvedIteration(statement, (cost, units) => {
+      measured[cost] += units;
+      return null;
+    });
+    assert.equal(complete.kind, "complete");
+    assert.equal(complete.value.iterationKind, "for-of");
+    assert.equal(complete.value.subject.expression === expression, true);
+    assert.equal(complete.value.mechanism.kind, "synchronous-iterator-protocol");
+    assert.equal(complete.value.mechanism.execution.kind, "selected");
+    assert.equal(complete.value.mechanism.execution.close.kind, "optional", "the declared array iterator's return is optional");
+    assert.ok(measured.work > 2 && measured.retained > 1);
+    const freshView = createTypeCheckerQueries(program, { sourceFile: index });
+    let warmWork = 0;
+    const warmReceipt = freshView.acquireResolvedIteration(statement, (cost, units) => {
+      assert.equal(cost, "work");
+      warmWork += units;
+      return null;
+    });
+    assert.equal(warmReceipt.kind === "complete" && warmReceipt.value === complete.value, true);
+    assert.ok(warmWork > 1 && warmWork < measured.work);
+    for (let limit = 0; limit <= warmWork; limit += 1) {
+      let remaining = limit;
+      const warm = freshView.acquireResolvedIteration(statement, (cost, units) => {
+        assert.equal(cost, "work", "the warm selection does not allocate");
+        remaining -= units;
+        return remaining < 0 ? stop : null;
+      });
+      if (limit < warmWork) assert.equal(warm.kind === "refused" && warm.stop === stop, true, String(limit));
+      else assert.equal(warm.kind === "complete" && warm.value === complete.value, true);
+    }
+    const unopened = checkedLoop();
+    const retained = unopened.queries.acquireResolvedIteration(unopened.statement, cost => cost === "retained" ? stop : null);
+    assert.equal(retained.kind === "refused" && retained.stop === stop, true);
+    const afterStop = unopened.queries.acquireResolvedIteration(unopened.statement, () => null);
+    assert.equal(afterStop.kind, "complete");
+    assert.equal(afterStop.value.subject.node === unopened.statement, true);
+    const cold = { work: 0, retained: 0 };
+    const unmeasured = checkedLoop();
+    const coldResult = unmeasured.queries.acquireResolvedIteration(unmeasured.statement, (cost, units) => {
+      cold[cost] += units;
+      return null;
+    });
+    assert.equal(coldResult.kind, "complete");
+    for (const cost of ["work", "retained"] as const) {
+      const borrower = checkedLoop();
+      let remaining = cold[cost] - 1;
+      const refused = borrower.queries.acquireResolvedIteration(borrower.statement, (requested, units) => {
+        if (cost === requested) remaining -= units;
+        return remaining < 0 ? stop : null;
+      });
+      assert.equal(refused.kind === "refused" && refused.stop === stop, true, cost);
+      const independent = checkedLoop();
+      const exact = { ...cold };
+      const succeeded = independent.queries.acquireResolvedIteration(independent.statement, (requested, units) => {
+        exact[requested] -= units;
+        return exact[requested] < 0 ? stop : null;
+      });
+      assert.equal(succeeded.kind, "complete", cost);
+      assert.deepEqual(exact, { work: 0, retained: 0 }, "a fresh owner completes at the exact cold bound");
+    }
+    assert.equal(reads, 0);
+  } finally {
+    Object.defineProperty(data, "Expression", original);
+    Object.defineProperty(statement, "Kind", originalKind);
+    Object.defineProperty(statement, "Parent", originalParent);
+  }
+});
 
 test("generator queries retain exact sync protocol and yield evidence", () => {
   const { program, index } = createProgram(`

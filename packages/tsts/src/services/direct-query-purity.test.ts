@@ -137,7 +137,11 @@ test("direct source queries are canonical and side-effect free across query orde
     () => elementAccess(source.checker, element),
     () => source.checker.getTypeAtLocation(assertion)?.type,
     () => source.checker.getTypeAtLocation(binary)?.type,
-    () => source.checker.getResolvedIterationInfo(iteration),
+    () => {
+      const selected = source.checker.acquireResolvedIteration(iteration, () => null);
+      assert.equal(selected.kind, "complete");
+      return selected.value;
+    },
     () => source.checker.getResolvedCallableCompletionInfo(callable),
   ] as const;
 

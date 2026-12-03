@@ -40,7 +40,8 @@ import {
   findNodesByKind,
   findPropertyAccessByName,
 } from "./type-checker-test-support.js";
-import type { ResolvedSourcePropertyAccessInfo } from "./type-checker.js";
+import type { ResolvedSourcePropertyAccessInfo, TypeCheckerQueries } from "./type-checker.js";
+import type { Node } from "../internal/ast/spine.js";
 
 // The member arm of a property access's result. Nothing stays nothing; the other arm is not expected in this file.
 function memberAccess(info: ResolvedSourcePropertyAccessInfo | undefined): Extract<ResolvedSourcePropertyAccessInfo, { readonly kind: "member" }> | undefined {
@@ -672,6 +673,11 @@ test("element access info preserves optional-chain source selection", () => {
   assertCleanSemanticDiagnostics(program, index);
 });
 
+function iterationInfo(queries: TypeCheckerQueries, node: Node | undefined) {
+  const result = queries.acquireResolvedIteration(node, () => null);
+  return result.kind === "complete" ? result.value : undefined;
+}
+
 test("iteration info preserves declaration and assignment element selection", () => {
   const { program, index } = createProgram(`
     declare const values: readonly number[];
@@ -685,12 +691,13 @@ test("iteration info preserves declaration and assignment element selection", ()
       existing;
     }
   `, { noLib: false });
+  assertCleanSemanticDiagnostics(program, index);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const statements = findNodesByKind(index, KindForOfStatement);
   assert.equal(statements.length, 2);
 
-  const declaration = queries.getResolvedIterationInfo(statements[0]);
-  const assignment = queries.getResolvedIterationInfo(statements[1]);
+  const declaration = iterationInfo(queries, statements[0]);
+  const assignment = iterationInfo(queries, statements[1]);
   assert.ok(declaration?.iterationKind === "for-of" && declaration.subject.node === statements[0]);
   assert.ok(assignment?.iterationKind === "for-of" && assignment.subject.node === statements[1]);
   assert.equal(declaration?.iterationKind, "for-of");
@@ -703,7 +710,7 @@ test("iteration info preserves declaration and assignment element selection", ()
   assert.equal(Object.isFrozen(declaration), true);
   assert.equal(Object.isFrozen(declaration?.mechanism), true);
   assertCleanSemanticDiagnostics(program, index);
-  const repeatedDeclaration = queries.getResolvedIterationInfo(statements[0]);
+  const repeatedDeclaration = iterationInfo(queries, statements[0]);
   assert.ok(repeatedDeclaration?.iterationKind === "for-of" && repeatedDeclaration.subject.node === statements[0]);
   assert.ok(
     repeatedDeclaration === declaration,
@@ -720,7 +727,7 @@ test("iteration info preserves declaration and assignment element selection", ()
   );
   assert.equal(repeatedDeclaration?.mechanism.kind, declaration?.mechanism.kind);
 
-  const repeatedAssignment = queries.getResolvedIterationInfo(statements[1]);
+  const repeatedAssignment = iterationInfo(queries, statements[1]);
   assert.ok(repeatedAssignment?.iterationKind === "for-of" && repeatedAssignment.subject.node === statements[1]);
   assert.ok(
     repeatedAssignment === assignment,
@@ -746,11 +753,12 @@ test("iteration info preserves for-await-of element and protocol evidence", () =
       }
     }
   `, { noLib: false });
+  assertCleanSemanticDiagnostics(program, index);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const statements = findNodesByKind(index, KindForOfStatement);
   assert.equal(statements.length, 1);
 
-  const selection = queries.getResolvedIterationInfo(statements[0]);
+  const selection = iterationInfo(queries, statements[0]);
   assert.ok(selection?.iterationKind === "for-await-of" && selection.subject.node === statements[0]);
   assert.equal(selection?.iterationKind, "for-await-of");
   assert.equal((selection?.sourceElementType.flags ?? 0) & TypeFlagsNumber, TypeFlagsNumber);
@@ -778,7 +786,7 @@ test("iteration subjects retain for-in, for-of and for-await-of facts without a 
     { node: forOf[1], subject: "for-of", iteration: "for-await-of" },
   ] as const;
   for (const entry of cases) {
-    const result = queries.getResolvedIterationInfo(entry.node);
+    const result = iterationInfo(queries, entry.node);
     assert.equal(result?.subject.kind, entry.subject, entry.iteration);
     assert.equal(result?.subject.node === entry.node, true, entry.iteration);
     assert.equal(result?.iterationKind, entry.iteration, entry.iteration);
@@ -1127,14 +1135,14 @@ test("spread iteration subjects expose the checker's own element type in arrays 
     assert.equal(spreads.length, 2, entry.name);
     for (const [position, spread] of spreads.entries()) {
       const label = `${entry.name}:${position === 0 ? "array" : "call"}`;
-      const result = queries.getResolvedIterationInfo(spread);
+      const result = iterationInfo(queries, spread);
       assert.equal(result?.subject.kind, "spread", label);
       assert.equal(result?.subject.node === spread, true, label);
       assert.equal(result !== undefined && !("iterationKind" in result) && !("mechanism" in result), true, label);
       assert.equal(result?.sourceIterableType === queries.getTypeAtLocation(Node_Expression(spread))?.type, true, label);
       assert.equal(result?.sourceElementType === queries.getTypeAtLocation(spread)?.type, true, label);
       assert.equal(queries.typeToString(result?.sourceElementType).split(" | ").sort().join(" | "), entry.element, label);
-      assert.equal(queries.getResolvedIterationInfo(spread) === result, true, label);
+      assert.equal(iterationInfo(queries, spread) === result, true, label);
       assert.equal(Object.isFrozen(result) && Object.isFrozen(result?.subject), true, label);
     }
   }

@@ -37,7 +37,7 @@ import {
   createExtensionForInIterationSelection,
   freezeExtensionCheckedIterationSelection,
 } from "./iteration-evidence.js";
-import type { ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
+import type { CompletedForOfSource, ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
 import {
   CheckModeContextual, CheckModeInferential, CheckModeIsForSignatureHelp, CheckModeNormal, CheckModeSkipContextSensitive, CheckModeSkipGenericFunctions, InferenceFlagsSkippedGenericFunction, IterationTypeKindReturn, IterationTypeKindYield,
   IterationTypeKindNext, IterationUseForOf, IterationUseForAwaitOf, IterationUseSpread,
@@ -115,7 +115,7 @@ import {
 } from "../relater.js";
 import { Checker_allTypesAssignableToKind, Checker_checkDestructuringAssignment, Checker_checkAssignmentOperator, Checker_isTypeEqualityComparableTo, Checker_isTypeAssignableToKind, Checker_isTypeAssignableToKindEx, Checker_checkSatisfiesExpression } from "./relations.js";
 import {
-  Checker_checkForOfIterationWithExtensionSelection, Checker_checkIteratedTypeOrElementType, Checker_getNonNullableTypeIfNeeded,
+  Checker_checkForOfIterationWithExtensionSelection, Checker_checkIteratedTypeOrElementType, Checker_getIteratedTypeOrElementType, Checker_getNonNullableTypeIfNeeded,
   Checker_checkNonNullType, Checker_checkNonNullExpression, Checker_getTypeFromTypeNode,
   Checker_getUnaryResultType, Checker_checkArithmeticOperandType, Checker_bothAreBigIntLike,
   Checker_checkNullishCoalesceOperands, Checker_checkFunctionExpressionOrObjectLiteralMethodDeferred,
@@ -156,7 +156,7 @@ import { Every, FirstOrNil, IfElse, OrElse } from "../../core/core.js";
 import { TextRange_Contains } from "../../core/text.js";
 import { OrderedSet_Add, OrderedSet_Values, OrderedSet_Clear } from "../../collections/ordered_set.js";
 import { Set_Clear } from "../../collections/set.js";
-import { LinkStore_Get } from "../../core/linkstore.js";
+import { LinkStore_Get, LinkStore_TryGet } from "../../core/linkstore.js";
 import {
   type Kind,
   KindBlock, KindVariableDeclarationList, KindReturnStatement,
@@ -3710,27 +3710,58 @@ export function keyBuilder_writeNode(receiver: GoPtr<keyBuilder>, node: GoPtr<No
  * }
  */
 export function Checker_checkRightHandSideOfForOf(receiver: GoPtr<Checker>, statement: GoPtr<Node>): GoPtr<Type> {
-  const use = IfElse(AsForInOrOfStatement(statement)!.AwaitModifier !== undefined, IterationUseForAwaitOf, IterationUseForOf);
-  return Checker_checkIteratedTypeOrElementType(
-    receiver,
-    use,
-    Checker_checkNonNullExpression(receiver, Node_Expression(statement)),
-    receiver!.undefinedType,
-    Node_Expression(statement),
-  );
+  const checker = receiver!;
+  const data = AsForInOrOfStatement(statement)!;
+  const expression = data.Expression;
+  const asynchronous = data.AwaitModifier !== undefined;
+  const use = asynchronous ? IterationUseForAwaitOf : IterationUseForOf;
+  const iterable = Checker_checkNonNullExpression(checker, expression);
+  if (iterable === undefined || expression === undefined || statement === undefined) {
+    return Checker_checkIteratedTypeOrElementType(checker, use, iterable, checker.undefinedType, expression);
+  }
+  const element = IsTypeAny(iterable) ? iterable
+    : Checker_getIteratedTypeOrElementType(checker, use, iterable, checker.undefinedType, expression, true);
+  if (checker.saveDeferredDiagnostics && checker.flowLoopStack.length === 0) {
+    admitNativeChecker(checker, "work");
+    const previous = LinkStore_TryGet(checker.nodeLinks, statement);
+    if (element === undefined || Checker_isErrorType(checker, iterable) || Checker_isErrorType(checker, element)) {
+      if (previous !== undefined) delete previous.completedForOf;
+    } else {
+      const iterationKind = asynchronous ? "for-await-of" : "for-of";
+      const known = previous?.completedForOf;
+      if (known?.expression !== expression || known.iterationKind !== iterationKind
+        || known.sourceIterableType !== iterable || known.sourceElementType !== element) {
+        admitNativeChecker(checker, "retained", previous === undefined ? 3 : 1);
+        const links = previous ?? LinkStore_Get(checker.nodeLinks, statement)!;
+        links.completedForOf = { expression, iterationKind, sourceIterableType: iterable, sourceElementType: element };
+      }
+    }
+  }
+  return element ?? checker.anyType;
+}
+
+export function Checker_getCompletedForOfSource(
+  checker: Checker,
+  sourceFile: GoPtr<SourceFile>,
+  statement: Node,
+): GoPtr<CompletedForOfSource> {
+  admitNativeChecker(checker, "work");
+  if (sourceFile === undefined || LinkStore_TryGet(checker.sourceFileLinks, sourceFile)?.typeChecked !== true) return undefined;
+  admitNativeChecker(checker, "work");
+  return LinkStore_TryGet(checker.nodeLinks, statement)?.completedForOf;
 }
 
 export function Checker_getResolvedSourceIterationInfo(
-  receiver: GoPtr<Checker>,
-  statement: GoPtr<Node>,
+  receiver: Checker,
+  sourceFile: SourceFile,
+  statement: Node,
+  kind: Node["Kind"],
 ): ExtensionCheckedIterationSelection | undefined {
-  if (receiver === undefined || statement === undefined) {
-    return undefined;
-  }
-  if (statement.Kind === KindSpreadElement) {
+  if (kind === KindSpreadElement) {
     let selection: ExtensionCheckedIterationSelection | undefined;
     checkSpreadExpressionWithIteration(receiver, statement, CheckModeNormal, (sourceIterableType, sourceElementType) => {
-      selection = freezeExtensionCheckedIterationSelection({
+      admitNativeChecker(receiver, "retained", 2);
+      selection = freezeExtensionCheckedIterationSelection(receiver, {
         subject: { kind: "spread", node: statement },
         sourceIterableType,
         sourceElementType,
@@ -3738,7 +3769,7 @@ export function Checker_getResolvedSourceIterationInfo(
     });
     return selection;
   }
-  if (statement.Kind === KindForInStatement) {
+  if (kind === KindForInStatement) {
     const data = AsForInOrOfStatement(statement);
     const sourceIterableType = Checker_getNonNullableTypeIfNeeded(
       receiver,
@@ -3761,28 +3792,30 @@ export function Checker_getResolvedSourceIterationInfo(
     }
     return sourceElementType === undefined
       ? undefined
-      : createExtensionForInIterationSelection(statement, sourceIterableType, sourceElementType);
+      : createExtensionForInIterationSelection(receiver, statement, sourceIterableType, sourceElementType);
   }
-  if (statement.Kind !== KindForOfStatement) {
+  if (kind !== KindForOfStatement) {
     return undefined;
   }
-  const data = AsForInOrOfStatement(statement);
-  const sourceIterableType = Checker_checkNonNullExpression(receiver, data?.Expression);
-  if (sourceIterableType === undefined) {
-    return undefined;
-  }
-  const iterationKind = data?.AwaitModifier === undefined ? "for-of" : "for-await-of";
+  const source = Checker_getCompletedForOfSource(receiver, sourceFile, statement);
+  if (source === undefined) return undefined;
+  admitNativeChecker(receiver, "work");
+  const known = source.selection;
+  if (known !== undefined) return known;
+  admitNativeChecker(receiver, "work", 4);
   const selection = Checker_checkForOfIterationWithExtensionSelection(
     receiver,
     statement,
-    iterationKind,
-    sourceIterableType,
+    source.expression,
+    source.iterationKind,
+    source.sourceIterableType,
     receiver.undefinedType,
-    data?.Expression,
   ).selection;
-  return selection === undefined
-    ? undefined
-    : freezeExtensionCheckedIterationSelection(selection);
+  if (selection === undefined || selection.sourceElementType !== source.sourceElementType) return undefined;
+  const completed = freezeExtensionCheckedIterationSelection(receiver, selection);
+  admitNativeChecker(receiver, "retained");
+  source.selection = completed;
+  return completed;
 }
 
 /**

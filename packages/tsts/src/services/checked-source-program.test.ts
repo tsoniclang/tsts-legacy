@@ -221,9 +221,10 @@ test("checked source program exposes one exact AST and direct checker decision s
   assert.equal(indexSignatureInfo?.selectedDeclaration !== undefined, true);
   assert.equal(source.checker.typeToString(indexSignatureInfo?.sourceReadType), "number");
 
-  const iteration = source.checker.getResolvedIterationInfo(iterations[0]);
-  assert.equal(iteration?.iterationKind, "for-of");
-  assert.equal(source.checker.typeToString(iteration?.sourceElementType), "number");
+  const iteration = source.checker.acquireResolvedIteration(iterations[0], () => null);
+  assert.equal(iteration.kind, "complete");
+  assert.equal(iteration.value.iterationKind, "for-of");
+  assert.equal(source.checker.typeToString(iteration.value.sourceElementType), "number");
 });
 
 test("checked source program resolves authored module literals on demand", () => {

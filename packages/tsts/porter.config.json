@@ -225,6 +225,11 @@
       "reason": "Additive target-neutral selected-call evidence companion for the TS-Go checker; it owns no upstream Go unit."
     },
     {
+      "match": "packages/tsts/src/internal/checker/checker/interface-call-application.ts",
+      "category": "extension-internal",
+      "reason": "Retains the target-neutral interface application and declaration provenance of actual native selected calls and methods; it owns no upstream Go unit."
+    },
+    {
       "match": "packages/tsts/src/internal/checker/checker/iteration-evidence.ts",
       "category": "extension-internal",
       "reason": "Additive target-neutral selected-iteration evidence companion for the TS-Go checker; it owns no upstream Go unit."

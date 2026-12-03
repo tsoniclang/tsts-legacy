@@ -29,6 +29,7 @@ import type { Node } from "../internal/ast/spine.js";
 import type { Symbol } from "../internal/ast/symbol.js";
 import {
   GetContainingFunction,
+  GetSourceFileOfNode,
   IsFunctionLikeDeclaration,
 } from "../internal/ast/utilities.js";
 import {
@@ -44,7 +45,7 @@ import {
   Checker_checkExpressionCached,
   Checker_checkYieldExpression,
   Checker_getCombinedNodeFlagsCached,
-  Checker_getResolvedSourceIterationInfo,
+  Checker_getCompletedForOfSource,
   Checker_functionHasImplicitReturn,
 } from "../internal/checker/checker/syntax-checking.js";
 import {
@@ -494,7 +495,7 @@ function resolveResourceAcquisition(
   ) {
     return undefined;
   }
-  const iteration = Checker_getResolvedSourceIterationInfo(checker, statement);
+  const iteration = Checker_getCompletedForOfSource(checker, GetSourceFileOfNode(statement), statement);
   if (iteration === undefined) {
     return undefined;
   }

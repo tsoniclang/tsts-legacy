@@ -5,8 +5,9 @@ import type { GoPtr } from "../go/compat.js";
 import type { Context } from "../go/context.js";
 import { Background } from "../go/context.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
-import { Node_Arguments, Node_Expression, Node_PropertyNameOrName, Node_Symbol, Node_Text, SourceFile_FileName, SourceFile_Path } from "../internal/ast/ast.js";
+import { AsSourceFile, Node_Arguments, Node_Expression, Node_PropertyNameOrName, Node_Symbol, Node_Text, SourceFile_FileName, SourceFile_Path } from "../internal/ast/ast.js";
 import { AsExportDeclaration } from "../internal/ast/generated/casts.js";
+import { KindForOfStatement, KindSourceFile } from "../internal/ast/generated/kinds.js";
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Node_Name } from "../internal/ast/spine.js";
 import type { Symbol } from "../internal/ast/symbol.js";
@@ -336,7 +337,8 @@ export interface TypeCheckerQueries {
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourcePropertyAccessInfo, Stop>;
   readonly acquireResolvedElementAccess: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceElementAccessInfo, Stop>;
-  readonly getResolvedIterationInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceIterationInfo>;
+  readonly acquireResolvedIteration: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceIterationInfo, Stop>;
   readonly getResolvedObjectLiteralElementInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceObjectLiteralElementInfo>;
   readonly getResolvedStorageInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceStorageInfo>;
   readonly acquireResolvedStorage: <Stop extends object>(node: GoPtr<Node>,
@@ -457,6 +459,46 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
     return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
   };
   const iterationInfos = new WeakMap<Node, ResolvedSourceIterationInfo>();
+  const readIteration = <Stop extends object>(node: GoPtr<Node>, admit: NativeCheckerAdmission<Stop>):
+    NativeCheckerResult<ResolvedSourceIterationInfo, Stop> => {
+    if (node === undefined) return { kind: "unavailable" };
+    let stopped = admit("work", 1);
+    if (stopped !== null) return { kind: "refused", stop: stopped };
+    const kind = node.Kind;
+    let current = node;
+    let currentKind = kind;
+    while (currentKind !== KindSourceFile) {
+      stopped = admit("work", 1);
+      if (stopped !== null) return { kind: "refused", stop: stopped };
+      const parent = current.Parent;
+      if (parent === undefined) return { kind: "unavailable" };
+      stopped = admit("work", 1);
+      if (stopped !== null) return { kind: "refused", stop: stopped };
+      current = parent;
+      currentKind = current.Kind;
+    }
+    stopped = admit("work", 1);
+    if (stopped !== null) return { kind: "refused", stop: stopped };
+    const sourceFile = AsSourceFile(current);
+    if (sourceFile === undefined) return { kind: "unavailable" };
+    const context = defaultOptions.context ?? Background();
+    const result = withSourceFileChecker(program, defaultOptions.sourceFile, sourceFile, context, checker =>
+      acquireLeasedChecker(checker, WithCheckerLifetime(context, CheckerLifetimeDiagnostics), admit, () => {
+        if (kind === KindForOfStatement) return Checker_getResolvedSourceIterationInfo(checker, sourceFile, node, kind);
+        admitNativeChecker(checker, "work");
+        const known = iterationInfos.get(node);
+        if (known !== undefined) return known;
+        const selected = Checker_getResolvedSourceIterationInfo(checker, sourceFile, node, kind);
+        if (selected !== undefined) {
+          admitNativeChecker(checker, "retained");
+          iterationInfos.set(node, selected);
+        }
+        return selected;
+      }));
+    if (result === undefined || result.kind === "unavailable") return { kind: "unavailable" };
+    if (result.kind === "refused") return result;
+    return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
+  };
   const objectLiteralElementInfos = new WeakMap<Node, ResolvedSourceObjectLiteralElementInfo>();
   const objectLiteralElementSymbols = new WeakMap<Type, ReadonlyMap<Node, Symbol>>();
   const storageInfos = new WeakMap<Node, ResolvedSourceStorageInfo>();
@@ -647,10 +689,7 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
     acquireResolvedCall: (node, admit) => readCall(node, { kind: "ready", admit }),
     acquireResolvedPropertyAccess: readProperty,
     acquireResolvedElementAccess: readElement,
-    getResolvedIterationInfo: (node) =>
-      memoizeResolvedNodeQuery(iterationInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) =>
-          Checker_getResolvedSourceIterationInfo(checker, node))),
+    acquireResolvedIteration: readIteration,
     getResolvedObjectLiteralElementInfo: (node) =>
       memoizeResolvedNodeQuery(objectLiteralElementInfos, node, () =>
         withCheckerForNode(program, node, defaultOptions, (checker) =>
