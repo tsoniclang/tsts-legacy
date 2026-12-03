@@ -20,6 +20,7 @@ import {
   Program_GetSuggestionDiagnostics,
   Program_GetSyntacticDiagnostics,
   Program_getSourceFilesToEmit,
+  SortAndDeduplicateDiagnostics,
 } from "../internal/compiler/program.js";
 import type { Program, ProgramOptions } from "../internal/compiler/program.js";
 import { GetParsedCommandLineOfConfigFile, GetSupportedExtensions, convertCompilerOptionsFromJsonWorker } from "../internal/tsoptions/tsconfigparsing.js";
@@ -45,6 +46,10 @@ import type { CheckedSourceProgram } from "../extensions/source-program.js";
 import { getProviderVirtualArtifactForCompiler } from "../extensions/provider-virtual-internal.js";
 import { createCompilerHost, createInMemoryFileSystem } from "./embedding-host.js";
 import type { CompilerHostOptions } from "./embedding-host.js";
+import { prepareSourceImports as loadSourceImports } from "./source-import-preparation.js";
+import type { SourceImportPreparation as LoadedSourceImports } from "./source-import-preparation.js";
+import { createAstReader } from "./ast-reader.js";
+import { flattenDiagnosticMessageText } from "./transpile.js";
 export type CompilerDiagnosticKind =
   | "config"
   | "program"
@@ -197,13 +202,13 @@ function createCompilerSessionForProgramOwner(
       if (finalizedHost === undefined) {
         throw new Error("Checked source requires an attached source-extension host.");
       }
-      const source = finalizedHost.getCompilerQueryContext(context);
+      const { source, diagnostics } = finalizedHost.publishCheckedSource(prepared.diagnostics, context);
       const checked = Object.freeze({
         ...source,
         program: prepared.program,
         sourceFiles: Object.freeze([...source.getSourceFiles()]),
         sourceFacts: createSourceFactQueries(finalizedHost),
-        diagnostics: prepared.diagnostics,
+        diagnostics,
         extensionDiagnostics: finalizedHost.diagnostics.all(),
       });
       checkedSourceProgram = checked;
@@ -345,7 +350,10 @@ function diagnosticKindRequiresSemanticProgram(kind: CompilerDiagnosticKind): bo
     || kind === "all";
 }
 
-export function createCompilerSessionFromFiles(options: InMemoryCompilerSessionOptions): CompilerSession {
+export type SourceImportPreparationInput = Omit<InMemoryCompilerSessionOptions,
+  "configFileName" | "extensionHostOptions" | "context"> & { readonly rootFiles: readonly string[] };
+
+function createFilesProgramInputs(options: InMemoryCompilerSessionOptions) {
   const files = options.files instanceof Map ? new Map(options.files) : new Map(Object.entries(options.files));
   const fileSystem = createInMemoryFileSystem({
     files,
@@ -386,12 +394,62 @@ export function createCompilerSessionFromFiles(options: InMemoryCompilerSessionO
     supplied.Errors = [...optionErrors];
     config = supplied;
   }
+  return { Config: config, Host: host,
+    ...(options.selectedLibraries !== undefined ? { SelectedLibraries: options.selectedLibraries } : {}) };
+}
+
+interface PreparedDiagnosticNote {
+  readonly code: number;
+  readonly message: string;
+  readonly site: { readonly fileName: string; readonly start: number; readonly length: number } | null;
+}
+
+export interface PreparedImportDiagnostic extends PreparedDiagnosticNote {
+  readonly category: Diagnostic["category"];
+  readonly arguments: readonly string[];
+  readonly related: readonly PreparedDiagnosticNote[];
+}
+
+export interface SourceImportPreparation extends Omit<LoadedSourceImports, "diagnostics"> {
+  readonly diagnostics: readonly PreparedImportDiagnostic[];
+}
+
+export function prepareSourceImports(input: SourceImportPreparationInput): SourceImportPreparation {
+  if ("configFileName" in input) throw new TypeError("Source import preparation accepts options and explicit roots, not a configuration file.");
+  if (!Array.isArray(input.rootFiles)) throw new TypeError("Source import preparation requires explicit roots.");
+  const { Config, Host, SelectedLibraries } = createFilesProgramInputs(input);
+  if (Config === undefined) throw new Error("Source import preparation requires a parsed command line.");
+  const prepared = loadSourceImports({ host: Host, config: Config,
+    ...(SelectedLibraries === undefined ? {} : { libraryFiles: SelectedLibraries }) });
+  const files = Host.FS();
+  const caseSensitive = files.UseCaseSensitiveFileNames();
+  const actualFileName = (path: string): string => caseSensitive ? path : files.Realpath(path);
+  const ast = createAstReader();
+  const note = (diagnostic: Diagnostic): PreparedDiagnosticNote => {
+    const file = diagnostic.file;
+    const message = flattenDiagnosticMessageText(diagnostic);
+    if (file === undefined) return { code: diagnostic.code, message, site: null };
+    const range = ast.sourceRange(file, diagnostic.loc.pos, diagnostic.loc.end);
+    if (range.kind !== "source") throw new Error("An import diagnostic must have a source range.");
+    return { code: diagnostic.code, message,
+      site: { fileName: actualFileName(ast.getFileName(file)), start: range.start, length: range.end - range.start } };
+  };
+  return { roots: caseSensitive ? prepared.roots : prepared.roots.map(root => root.state === "missing" ? root : { ...root, fileName: actualFileName(root.fileName) }),
+    files: caseSensitive ? prepared.files : prepared.files.map(file => ({ ...file, fileName: actualFileName(file.fileName),
+      references: file.references.map(reference => reference.resolution.kind === "unresolved" ? reference : {
+        ...reference, resolution: { kind: "resolved", fileName: actualFileName(reference.resolution.fileName) },
+      }) })), diagnostics: prepared.diagnostics.map(diagnostic => ({
+    ...note(diagnostic), category: diagnostic.category, arguments: diagnostic.messageArgs,
+    related: diagnostic.relatedInformation.map(entry => {
+      if (entry === undefined) throw new Error("An import diagnostic contains an absent related diagnostic.");
+      return note(entry);
+    }),
+  })) };
+}
+
+export function createCompilerSessionFromFiles(options: InMemoryCompilerSessionOptions): CompilerSession {
   return createCompilerSession({
-    programOptions: {
-      Config: config,
-      Host: host,
-      ...(options.selectedLibraries !== undefined ? { SelectedLibraries: options.selectedLibraries } : {}),
-    },
+    programOptions: createFilesProgramInputs(options),
     ...(options.extensionHostOptions !== undefined ? { extensionHostOptions: options.extensionHostOptions } : {}),
     ...(options.context !== undefined ? { context: options.context } : {}),
   });
@@ -416,14 +474,14 @@ function getDiagnostics(program: GoPtr<Program>, context: Context, kind: Compile
     case "declaration":
       return diagnosticsOrEmpty(Program_GetDeclarationDiagnostics(program, context, sourceFile));
     case "all":
-      return [
+      return SortAndDeduplicateDiagnostics([
         ...diagnosticsOrEmpty(Program_GetConfigFileParsingDiagnostics(program)),
         ...diagnosticsOrEmpty(Program_GetProgramDiagnostics(program)),
         ...diagnosticsOrEmpty(Program_GetGlobalDiagnostics(program, context)),
         ...diagnosticsOrEmpty(Program_GetSyntacticDiagnostics(program, context, sourceFile)),
         ...diagnosticsOrEmpty(Program_GetBindDiagnostics(program, context, sourceFile)),
         ...diagnosticsOrEmpty(Program_GetSemanticDiagnostics(program, context, sourceFile)),
-      ];
+      ]);
   }
 }
 

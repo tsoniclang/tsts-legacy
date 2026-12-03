@@ -142,6 +142,7 @@ export type {
   ResolvedSourceElementAccessInfo,
   ResolvedSourceFlowCondition,
   ResolvedSourceFlowConditionInfo,
+  ResolvedSourceIntrinsicValueInfo,
   ResolvedSourceIterationInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceObjectLiteralElementInfo,
@@ -151,8 +152,11 @@ export type {
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceStorageInfo,
   ResolvedSourceTypeInfo,
+  ResolvedModuleExport,
+  ResolvedSourceModuleLink,
   ResolvedSourceWellKnownSymbolInfo,
   ResolvedSourceYieldInfo,
+  SourceTypeRequest,
   TypeCheckerQueries,
 } from "./services/type-checker.js";
 export { createCompilerHost, createInMemoryFileSystem, getBundledLibraryClosure, getBundledLibraryPath, withBundledLibraries } from "./services/embedding-host.js";
@@ -167,20 +171,32 @@ export type {
 } from "./services/ast-reader.js";
 export { createCompilerSession, createCompilerSessionFromFiles, createCompilerSessionFromProgram } from "./services/compiler-session.js";
 export type { CompilerDiagnosticKind, CompilerSession, CompilerSessionOptions, InMemoryCompilerSessionOptions } from "./services/compiler-session.js";
+export type { NativeCheckerAdmission } from "./internal/checker/resource-admission.js";
 export type {
+  CompletedTupleFormal,
+  StructuredTypeInventory,
+  TypeConditionalComponents,
+  TypeConditionalBranch,
   TypeIndexInfo,
   TypeIntrinsicNullishFlags,
   TypeMappedPropertyInfo,
+  TypePropertyHeader,
+  TypePropertyHeaderInventory,
   TypePropertyInfo,
+  TypePropertyInventory,
+  TypePropertyRead,
   TypeReferenceArgumentInfo,
   TypeSignatureParameterInfo,
   TypeSignatureInfo,
   TypeSignatureThisParameterInfo,
   TypeShapeQueries,
   TypeTupleElementInfo,
+  TypeTupleInfo,
+  NativeArrayTypeInfo,
 } from "./services/type-shape.js";
-export type { TypeAliasApplicationInfo, TypeAliasConditionalStep } from "./services/type-applications.js";
+export type { RetainedTypeAliasApplication, TypeAliasApplicationInfo, TypeAliasConditionalStep } from "./services/type-applications.js";
 export type { TypeIndexedAccessComponents, TypeIndexedAccessMember, TypeIndexedAccessSelection } from "./services/type-indexed-access.js";
+export type { TypeKeyOfComponents, TypeSubstitutionComponents, TypeTemplateLiteralComponents } from "./services/type-dependent-operands.js";
 export type { Node, SourceFile } from "./internal/ast/ast.js";
 export type { Diagnostic } from "./internal/ast/diagnostic.js";
 export type { Symbol } from "./internal/ast/symbol.js";
@@ -242,6 +258,7 @@ export type {
   ResolvedCallArgumentEvidence,
   ResolvedCallArgumentMap,
   ResolvedCallEvidence,
+  ResolvedCallInterfaceApplication,
   ResolvedCallInferenceContribution,
   ResolvedCallInferenceEvidence,
   ResolvedCallInferenceOrigin,
@@ -253,14 +270,15 @@ export type {
   ResolvedCheckerBackingConstraint,
   ResolvedCheckerDiagnosticOwnership,
   ResolvedCheckerDiagnosticCoverage,
+  ResolvedInterfaceCallOccurrence,
   ResolvedOriginalSignatureEvidence,
 } from "./internal/checker/types.js";
 export { readOriginalSignature } from "./internal/checker/original-signature-evidence.js";
-export { ContextFlagsSkipBindingPatterns, TypeFlagsUniqueESSymbol } from "./internal/checker/types.js";
-export { prepareSourceImports } from "./services/source-import-preparation.js";
+export { hasDeclaredIndexReadEvidence } from "./internal/checker/checker/source-type-answers.js";
+export { ContextFlagsSkipBindingPatterns, TypeFlagsConditional, TypeFlagsEnumLike, TypeFlagsIndexedAccess, TypeFlagsUniqueESSymbol } from "./internal/checker/types.js";
+export { prepareSourceImports } from "./services/compiler-session.js";
+export type { PreparedImportDiagnostic, SourceImportPreparation, SourceImportPreparationInput } from "./services/compiler-session.js";
 export type {
-  SourceImportPreparationInput,
   SourceImportPreparationReference,
   SourceImportPreparationFile,
-  SourceImportPreparation,
 } from "./services/source-import-preparation.js";

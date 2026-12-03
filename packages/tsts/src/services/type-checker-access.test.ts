@@ -1,6 +1,8 @@
-import { requireApplicableCallInfo } from "./type-checker-test-support.js";
+import { elementAccess, propertyAccess } from "./type-checker-test-support.js";
+import { propertyRows, requireApplicableCallInfo } from "./type-checker-test-support.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Background } from "../go/context.js";
 import { Node_Expression, Node_Text, Node_Type } from "../internal/ast/ast.js";
 import { Node_Name } from "../internal/ast/spine.js";
 import { attachExtensionHost, attachExtensionHostToProgram, getExtensionHost } from "../extensions/host.js";
@@ -24,9 +26,14 @@ import {
   KindTypeAliasDeclaration,
   KindVariableDeclaration,
 } from "../internal/ast/generated/kinds.js";
-import { TypeFlagsNumber, TypeFlagsNumberLiteral, TypeFlagsString } from "../internal/checker/types.js";
+import { TypeFlagsNumber, TypeFlagsNumberLiteral, TypeFlagsString, Type_AsUnionOrIntersectionType } from "../internal/checker/types.js";
+import { Checker_GetPropertiesOfType } from "../internal/checker/exports.js";
+import { Checker_getUnionOrIntersectionProperty } from "../internal/checker/checker/symbols.js";
+import { runNativeCheckerAcquisition } from "../internal/checker/resource-admission.js";
+import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { createTypeCheckerQueries } from "./type-checker.js";
 import { createTypeShapeQueries } from "./type-shape.js";
+import type { TypePropertyInfo, TypePropertyRead } from "./type-shape.js";
 import {
   assertCleanSemanticDiagnostics,
   createProgram,
@@ -312,8 +319,8 @@ test("property selection uses the selected symbol with distinct read and write t
   const readAccess = valueAccesses[0];
   const writeAccess = valueAccesses[1];
   const selectedSymbol = queries.getSymbolAtLocation(Node_Name(readAccess));
-  const readInfo = memberAccess(queries.getResolvedPropertyAccessInfo(readAccess));
-  const writeInfo = memberAccess(queries.getResolvedPropertyAccessInfo(writeAccess));
+  const readInfo = memberAccess(propertyAccess(queries, readAccess));
+  const writeInfo = memberAccess(propertyAccess(queries, writeAccess));
 
   assert.equal(queries.getSymbolName(selectedSymbol), "value");
   assert.equal((queries.getTypeOfSymbol(selectedSymbol)?.flags ?? 0) & TypeFlagsString, TypeFlagsString);
@@ -332,7 +339,7 @@ test("property selection uses the selected symbol with distinct read and write t
   assert.equal(readInfo?.selectedWriteDeclaration, undefined);
   assert.equal(writeInfo?.selectedReadDeclaration, undefined);
   assert.equal(writeInfo?.selectedWriteDeclaration?.Kind, KindSetAccessor);
-  const repeatedRead = memberAccess(queries.getResolvedPropertyAccessInfo(readAccess));
+  const repeatedRead = memberAccess(propertyAccess(queries, readAccess));
   assert.ok(
     repeatedRead === readInfo,
     "Repeated property queries must retain the exact resolved access result.",
@@ -373,15 +380,15 @@ test("receiver evidence identifies the intrinsic global object without spelling 
   assert.equal(properties.length, 4);
   const expected = ["global-object", "global-object", undefined, undefined];
   for (const [index, node] of properties.entries()) {
-    const info = memberAccess(queries.getResolvedPropertyAccessInfo(node));
+    const info = memberAccess(propertyAccess(queries, node));
     assert.equal(info?.receiver.intrinsic, expected[index]);
-    assert.ok(memberAccess(queries.getResolvedPropertyAccessInfo(node)) === info, "a repeated read returns the cached record");
+    assert.ok(memberAccess(propertyAccess(queries, node)) === info, "a repeated read returns the cached record");
     assert.ok(Object.isFrozen(info?.receiver));
   }
   const element = findNodesByKind(index, KindElementAccessExpression)[0];
-  const info = queries.getResolvedElementAccessInfo(element);
+  const info = elementAccess(queries, element);
   assert.equal(info?.receiver.intrinsic, "global-object");
-  assert.ok(queries.getResolvedElementAccessInfo(element) === info, "a repeated element read returns the cached record");
+  assert.ok(elementAccess(queries, element) === info, "a repeated element read returns the cached record");
 });
 
 test("property access info preserves compound read-write and optional-chain roles", () => {
@@ -399,8 +406,8 @@ test("property access info preserves compound read-write and optional-chain role
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const valueAccess = findPropertyAccessByName(index, "value", () => true);
   const advanceAccess = findPropertyAccessByName(index, "advance", () => true);
-  const valueInfo = memberAccess(queries.getResolvedPropertyAccessInfo(valueAccess));
-  const advanceInfo = memberAccess(queries.getResolvedPropertyAccessInfo(advanceAccess));
+  const valueInfo = memberAccess(propertyAccess(queries, valueAccess));
+  const advanceInfo = memberAccess(propertyAccess(queries, advanceAccess));
 
   assert.equal(valueInfo?.accessMode, "read-write");
   assert.equal((valueInfo?.sourceReadType?.flags ?? 0) & TypeFlagsNumber, TypeFlagsNumber);
@@ -425,8 +432,8 @@ test("property access info distinguishes the exact receiver value from its selec
   const accesses = findNodesByKind(index, KindPropertyAccessExpression)
     .filter((node) => Node_Text(Node_Name(node)) === "value");
   assert.equal(accesses.length, 2);
-  const direct = memberAccess(queries.getResolvedPropertyAccessInfo(accesses[0]));
-  const aliased = memberAccess(queries.getResolvedPropertyAccessInfo(accesses[1]));
+  const direct = memberAccess(propertyAccess(queries, accesses[0]));
+  const aliased = memberAccess(propertyAccess(queries, accesses[1]));
 
   assert.equal(direct?.receiver.valueDeclaration?.Kind, KindClassDeclaration);
   assert.equal(aliased?.receiver.valueDeclaration?.Kind, KindVariableDeclaration);
@@ -457,7 +464,7 @@ test("property access info retains both exact accessor declarations for read-wri
   `);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const access = findPropertyAccessByName(index, "value", () => true);
-  const selected = memberAccess(queries.getResolvedPropertyAccessInfo(access));
+  const selected = memberAccess(propertyAccess(queries, access));
 
   assert.equal(selected?.accessMode, "read-write");
   assert.equal(selected?.selectedReadDeclaration?.Kind, KindGetAccessor);
@@ -487,7 +494,7 @@ test("element access info preserves mapped declarations and proven tuple ordinal
   const accesses = findNodesByKind(index, KindElementAccessExpression);
   assert.equal(accesses.length, 2);
 
-  const mapped = queries.getResolvedElementAccessInfo(accesses[0]);
+  const mapped = elementAccess(queries, accesses[0]);
   assert.ok(mapped?.accessMode === "read", "Mapped element access must be a checked read.");
   assert.equal(mapped?.selectedSymbol === undefined, true);
   assert.ok(mapped?.selectedDeclaration !== undefined);
@@ -501,13 +508,13 @@ test("element access info preserves mapped declarations and proven tuple ordinal
     "Element receiver evidence must retain the exact lexically selected symbol.",
   );
 
-  const tuple = queries.getResolvedElementAccessInfo(accesses[1]);
+  const tuple = elementAccess(queries, accesses[1]);
   assert.ok(tuple?.accessMode === "read", "Tuple element access must be a checked read.");
   assert.equal(tuple?.selectedElementIndex, 1);
   assert.equal(tuple.sourceReadType.flags & TypeFlagsNumber, TypeFlagsNumber);
 
   assertCleanSemanticDiagnostics(program, index);
-  const repeatedMapped = queries.getResolvedElementAccessInfo(accesses[0]);
+  const repeatedMapped = elementAccess(queries, accesses[0]);
   assert.ok(
     repeatedMapped === mapped,
     "Repeated mapped-element queries must retain the exact resolved access result.",
@@ -522,7 +529,7 @@ test("element access info preserves mapped declarations and proven tuple ordinal
   );
   assert.equal(repeatedMapped?.selectedElementIndex, mapped?.selectedElementIndex);
 
-  const repeatedTuple = queries.getResolvedElementAccessInfo(accesses[1]);
+  const repeatedTuple = elementAccess(queries, accesses[1]);
   assert.ok(
     repeatedTuple === tuple,
     "Repeated tuple-element queries must retain the exact resolved access result.",
@@ -555,7 +562,7 @@ test("named index access retains the exact index, writability and immutable sele
   `, { noLib: false });
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const accesses = findNodesByKind(index, KindPropertyAccessExpression);
-  const mapped = accesses.slice(0, 3).map(access => memberAccess(queries.getResolvedPropertyAccessInfo(access)));
+  const mapped = accesses.slice(0, 3).map(access => memberAccess(propertyAccess(queries, access)));
   assert.deepEqual(mapped.map(selection => selection?.accessMode), ["write", "read-write", "read"]);
   for (const selection of mapped) {
     assert.ok(selection?.selectedIndex);
@@ -565,18 +572,18 @@ test("named index access retains the exact index, writability and immutable sele
     assert.ok(Object.isFrozen(selection) && Object.isFrozen(selection.selectedIndex));
     assert.ok(Object.isFrozen(selection.selectedIndex.components));
   }
-  const dynamic = memberAccess(queries.getResolvedPropertyAccessInfo(accesses[3]));
+  const dynamic = memberAccess(propertyAccess(queries, accesses[3]));
   assert.ok(dynamic?.selectedIndex?.declaration);
   assert.equal(dynamic.selectedIndex.readonly, false);
-  assert.ok(memberAccess(queries.getResolvedPropertyAccessInfo(accesses[4]))?.selectedIndex === undefined, "a fixed member selects no index signature");
-  const immutable = memberAccess(queries.getResolvedPropertyAccessInfo(accesses[5]));
+  assert.ok(memberAccess(propertyAccess(queries, accesses[4]))?.selectedIndex === undefined, "a fixed member selects no index signature");
+  const immutable = memberAccess(propertyAccess(queries, accesses[5]));
   assert.ok(immutable?.selectedIndex);
   assert.equal(immutable.selectedIndex.readonly, true);
   assert.equal(immutable.writable, false);
-  const pattern = memberAccess(queries.getResolvedPropertyAccessInfo(accesses[6]));
+  const pattern = memberAccess(propertyAccess(queries, accesses[6]));
   assert.ok(pattern?.selectedIndex?.valueType);
   assert.equal(pattern.selectedIndex.valueType.flags & TypeFlagsNumber, TypeFlagsNumber);
-  assert.ok(memberAccess(queries.getResolvedPropertyAccessInfo(accesses[0])) === mapped[0], "a repeated read returns the cached record");
+  assert.ok(memberAccess(propertyAccess(queries, accesses[0])) === mapped[0], "a repeated read returns the cached record");
   assertCleanSemanticDiagnostics(program, index);
 });
 
@@ -600,7 +607,7 @@ test("element access exposes no fixed tuple ordinal without one exact checker pr
   assert.equal(accesses.length, 4);
 
   for (const access of accesses) {
-    const selected = queries.getResolvedElementAccessInfo(access);
+    const selected = elementAccess(queries, access);
     assert.equal(selected?.accessMode, "read");
     assert.equal(selected?.selectedElementIndex, undefined);
   }
@@ -623,9 +630,9 @@ test("element access info distinguishes read, write, and read-write index operat
   const accesses = findNodesByKind(index, KindElementAccessExpression);
   assert.equal(accesses.length, 3);
 
-  const read = queries.getResolvedElementAccessInfo(accesses[0]);
-  const write = queries.getResolvedElementAccessInfo(accesses[1]);
-  const readWrite = queries.getResolvedElementAccessInfo(accesses[2]);
+  const read = elementAccess(queries, accesses[0]);
+  const write = elementAccess(queries, accesses[1]);
+  const readWrite = elementAccess(queries, accesses[2]);
   assert.equal(read?.accessMode, "read");
   assert.equal(write?.accessMode, "write");
   assert.equal(readWrite?.accessMode, "read-write");
@@ -655,7 +662,7 @@ test("element access info preserves optional-chain source selection", () => {
   `);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const access = findNodesByKind(index, KindElementAccessExpression)[0];
-  const selected = queries.getResolvedElementAccessInfo(access);
+  const selected = elementAccess(queries, access);
 
   assert.equal(selected?.accessMode, "read");
   assert.equal(selected?.optionalChain, true);
@@ -780,6 +787,32 @@ test("iteration subjects retain for-in, for-of and for-await-of facts without a 
   }
 });
 
+test("global property origins belong only to the actual checker-created intrinsic symbols", () => {
+  const { program, index } = createProgram(`
+    export type Environment = typeof globalThis;
+    declare const nativeEnvironment: Environment;
+    declare const lookalikes: { globalThis: string; undefined: boolean };
+  `, { noLib: false });
+  assertCleanSemanticDiagnostics(program, index);
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const shape = createTypeShapeQueries(program, { sourceFile: index });
+  const variables = findNodesByKind(index, KindVariableDeclaration);
+  const native = propertyRows(shape, queries.getTypeAtLocation(variables[0])?.type);
+  assert.deepEqual(native.filter(property => property.intrinsicOrigin !== undefined)
+    .map(property => [property.name, property.intrinsicOrigin]).sort(), [["globalThis", "global-this"], ["undefined", "undefined"]]);
+  for (const property of native.filter(property => property.intrinsicOrigin !== undefined)) {
+    assert.equal(queries.getSymbolValueDeclaration(property.symbol), undefined);
+    assert.equal(property.rootSymbols.length, 1);
+    assert.equal(property.rootSymbols[0] === property.symbol, true);
+  }
+  const authored = propertyRows(shape, queries.getTypeAtLocation(variables[1])?.type);
+  assert.deepEqual(authored.map(property => property.name).sort(), ["globalThis", "undefined"]);
+  for (const property of authored) {
+    assert.equal(property.intrinsicOrigin, undefined);
+    assert.equal(queries.getSymbolValueDeclaration(property.symbol) !== undefined, true);
+  }
+});
+
 test("mapped property metadata retains actual mapped owners, checked keys and synthetic property origins", () => {
   const { program, index } = createProgram(`
     type int32 = number;
@@ -820,7 +853,7 @@ test("mapped property metadata retains actual mapped owners, checked keys and sy
   ];
   for (const entry of cases) {
     const type = queries.getTypeAtLocation(variable(entry.name))?.type;
-    const properties = shape.getPropertyInfos(type);
+    const properties = propertyRows(shape, type);
     const expectedOwner = entry.owner ?? Node_Type(queries.getPrimarySymbolDeclaration(queries.getTypeAliasSymbol(type)));
     assert.equal(expectedOwner?.Kind, KindMappedType, entry.name);
     assert.equal(properties.length, entry.keys?.length ?? 2, entry.name);
@@ -846,12 +879,226 @@ test("mapped property metadata retains actual mapped owners, checked keys and sy
       }
     }
     if (entry.keys !== undefined) assert.deepEqual(keys, entry.keys, entry.name);
-    const repeated = shape.getPropertyInfos(type);
+    const repeated = propertyRows(shape, type);
     assert.equal(repeated.every((property, position) => property.mapped?.keyType === properties[position]?.mapped?.keyType &&
       property.mapped?.syntheticOrigin === properties[position]?.mapped?.syntheticOrigin &&
       property.mapped?.declaration === properties[position]?.mapped?.declaration), true, entry.name);
   }
-  assert.equal(shape.getPropertyInfos(queries.getTypeAtLocation(variable("ordinary"))?.type).every(property => property.mapped === undefined), true);
+  assert.equal(propertyRows(shape, queries.getTypeAtLocation(variable("ordinary"))?.type).every(property => property.mapped === undefined), true);
+});
+
+test("wide composite properties finish in native order and retain the canonical symbols", () => {
+  const fields = Array.from({ length: 256 }, (_, index) => `field${255 - index}`);
+  const properties = fields.map(name => `${name}: T;`).join(" ");
+  const { program, index } = createProgram(`
+    interface First<T> { ${properties} first: T; }
+    interface Second<T> { ${properties} second: T; }
+    declare const joined: First<number> | Second<string>;
+    declare const combined: First<number> & Second<number>;
+  `);
+  assertCleanSemanticDiagnostics(program, index);
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const shape = createTypeShapeQueries(program, { sourceFile: index });
+  const variables = findNodesByKind(index, KindVariableDeclaration);
+  assert.equal(variables.length, 2);
+  for (const [position, declaration] of variables.entries()) {
+    const type = queries.getTypeAtLocation(declaration)?.type;
+    const original = propertyRows(shape, type);
+    const expected = position === 0 ? fields : [...fields, "first", "second"];
+    assert.deepEqual(original.map(row => row.name), expected);
+    const repeated = propertyRows(shape, type);
+    assert.equal(repeated.length, original.length);
+    assert.equal(repeated.every((row, rowIndex) =>
+      row.symbol === original[rowIndex]?.symbol && row.type === original[rowIndex]?.type), true);
+  }
+});
+
+test("an acquired union inventory admits only the reached effective property", () => {
+  const { program, index } = createProgram(`
+    interface Left<T> { first: T; later: T; }
+    interface Middle<T> { first: T; later: T; }
+    interface Right<T> { first: T; later: T; }
+    type Joined = Left<string> | Middle<number> | Right<boolean>;
+    declare const empty: {};
+  `);
+  assertCleanSemanticDiagnostics(program, index);
+  const checker = createTypeCheckerQueries(program, { sourceFile: index });
+  const shape = createTypeShapeQueries(program, { sourceFile: index });
+  const [joined] = findNodesByKind(index, KindTypeAliasDeclaration);
+  const [empty] = findNodesByKind(index, KindVariableDeclaration);
+  const type = checker.getTypeFromTypeNode(Node_Type(joined))?.type;
+  const owner = type?.checker;
+  assert.ok(owner && type);
+  const symbols = Checker_GetPropertiesOfType(owner, type);
+  const [first, later] = symbols;
+  assert.ok(first && later);
+  const resolved = () => symbols.map(symbol => LinkStore_TryGet(owner.valueSymbolLinks, symbol)?.resolvedType !== undefined);
+  assert.deepEqual(resolved(), [false, false]);
+  const original = { dimension: "work", maximum: 0 };
+  let stop: typeof original | null = null;
+  const structured = shape.getStructuredInventory<typeof original>(type, () => stop);
+  assert.equal(structured.kind, "complete");
+  const inventory = structured.value.properties;
+  assert.equal(inventory.mayHaveRows, true);
+  assert.deepEqual(resolved(), [false, false]);
+  const initial = shape.getStructuredInventory<typeof original>(type, () => stop);
+  assert.equal(initial.kind, "complete");
+  stop = original;
+  assert.deepEqual(initial.value.properties.next(), { kind: "refused", stop: original });
+  assert.deepEqual(resolved(), [false, false]);
+  stop = null;
+  const admitted = inventory.next();
+  assert.ok(admitted.kind === "complete" && admitted.value !== null);
+  assert.equal(admitted.value.symbol, first);
+  assert.deepEqual(resolved(), [true, false]);
+  stop = original;
+  const refused = inventory.next();
+  assert.ok(refused.kind === "refused");
+  assert.equal(refused.stop, original);
+  stop = null;
+  assert.deepEqual(inventory.next(), { kind: "refused", stop: original });
+  assert.deepEqual(resolved(), [true, false]);
+  const foreign = createProgram("declare const foreign: boolean;");
+  const crossed = createTypeShapeQueries(foreign.program, { sourceFile: foreign.index });
+  assert.equal(crossed.getStructuredInventory(type, () => assert.fail("A foreign acquisition is not charged.")).kind, "unavailable");
+  const emptyInventory = shape.getStructuredInventory(checker.getTypeAtLocation(empty)?.type, () => null);
+  assert.ok(emptyInventory.kind === "complete" && !emptyInventory.value.properties.mayHaveRows);
+  assert.deepEqual(emptyInventory.value.properties.next(), { kind: "complete", value: null });
+});
+
+test("native composite method installation is atomic in each augmentation cache", () => {
+  const open = () => {
+    const { program, index } = createProgram(`
+      interface Actual<T> { ping(): T; unopened(): never; }
+      interface Extra { extra: boolean; }
+      type Joined = Actual<number> & Extra;
+    `);
+    assertCleanSemanticDiagnostics(program, index);
+    const checker = createTypeCheckerQueries(program, { sourceFile: index });
+    const [joined] = findNodesByKind(index, KindTypeAliasDeclaration);
+    const type = checker.getTypeFromTypeNode(Node_Type(joined))?.type;
+    const owner = type?.checker;
+    const native = type === undefined ? undefined : Type_AsUnionOrIntersectionType(type);
+    assert.ok(type && owner && native);
+    assert.equal(native.propertyCache?.has("ping") === true || native.propertyCacheWithoutFunctionPropertyAugment?.has("ping") === true, false);
+    return { type, owner, native };
+  };
+  const stop = { kind: "original composite property stop" };
+  for (const firstSkip of [false, true]) {
+    const complete = open();
+    const spent = { work: 0, retained: 0 };
+    const result = runNativeCheckerAcquisition(complete.owner, Background(), (cost, units) => {
+      spent[cost] += units;
+      return null;
+    }, () => assert.fail("Successful native acquisition cannot terminate a checker."), () =>
+      Checker_getUnionOrIntersectionProperty(complete.owner, complete.type, "ping", firstSkip));
+    assert.ok(result.kind === "complete" && result.value !== undefined);
+    assert.ok(spent.work > 0 && spent.retained > 0);
+    const normalBefore = complete.native.propertyCache?.get("ping");
+    assert.ok(normalBefore !== undefined && "methodAnchor" in normalBefore);
+    assert.equal(normalBefore.property === result.value && normalBefore.methodAnchor.symbol?.Name === "Actual", true);
+    const nonAugmentedBefore = complete.native.propertyCacheWithoutFunctionPropertyAugment?.get("ping");
+    assert.equal(nonAugmentedBefore === (firstSkip ? normalBefore : undefined), true);
+    const second = Checker_getUnionOrIntersectionProperty(complete.owner, complete.type, "ping", !firstSkip);
+    assert.equal(second === result.value, true);
+    assert.equal(complete.native.propertyCache?.get("ping") === normalBefore, true);
+    const withoutAugment = complete.native.propertyCacheWithoutFunctionPropertyAugment?.get("ping");
+    assert.ok(withoutAugment !== undefined && "methodAnchor" in withoutAugment);
+    assert.equal(withoutAugment.property === second && withoutAugment.methodAnchor === normalBefore.methodAnchor, true);
+    assert.equal(complete.native.propertyCache?.has("unopened") === true ||
+      complete.native.propertyCacheWithoutFunctionPropertyAugment?.has("unopened") === true, false);
+    for (const resource of ["work", "retained"] as const) {
+      const cold = open();
+      let cumulative = 0;
+      const refused = runNativeCheckerAcquisition(cold.owner, Background(), (cost, units) => {
+        if (cost === resource) cumulative += units;
+        return cumulative >= spent[resource] ? stop : null;
+      }, () => {}, () => Checker_getUnionOrIntersectionProperty(cold.owner, cold.type, "ping", firstSkip));
+      assert.equal(refused.kind === "refused" && refused.stop === stop, true, `${firstSkip}/${resource}`);
+      assert.equal(cold.native.propertyCache?.has("ping") === true ||
+        cold.native.propertyCacheWithoutFunctionPropertyAugment?.has("ping") === true, false, `${firstSkip}/${resource}`);
+    }
+  }
+});
+
+for (const width of [64, 512]) test(`wide native property inventory leaves ${width - 1} unreached values untouched`, context => {
+  const open = (width: number, selected: boolean) => {
+    const fields = Array.from({ length: width }, (_, index) => `field${index}: T;`).join(" ");
+    const { program, index } = createProgram(`
+      interface Left<T> { ${fields} left: T; }
+      interface Right<T> { ${fields} right: T; }
+      type Joined = Left<string> | Right<number>;
+      ${selected ? "declare const joined: Joined; export const value = joined.field0;" : ""}
+    `);
+    assertCleanSemanticDiagnostics(program, index);
+    const checker = createTypeCheckerQueries(program, { sourceFile: index });
+    const shape = createTypeShapeQueries(program, { sourceFile: index });
+    const [joined] = findNodesByKind(index, KindTypeAliasDeclaration);
+    const type = checker.getTypeFromTypeNode(Node_Type(joined))?.type;
+    const owner = type?.checker;
+    assert.ok(type && owner);
+    const [access] = findNodesByKind(index, KindPropertyAccessExpression);
+    return { checker, shape, type, owner, access };
+  };
+  const cold = open(width, false);
+  const native = Type_AsUnionOrIntersectionType(cold.type);
+  assert.ok(native);
+  const completedValues = () => [...(native.propertyCache?.entries() ?? [])]
+    .filter(([, row]) => {
+      const symbol = "property" in row ? row.property : row;
+      return LinkStore_TryGet(cold.owner.valueSymbolLinks, symbol)?.resolvedType !== undefined;
+    }).map(([name]) => name);
+  assert.deepEqual(completedValues(), []);
+  const header = { work: 0, retained: 0 };
+  const row = { work: 0, retained: 0 };
+  let receipt = header;
+  let stop: { readonly resource: string } | null = null;
+  const offered = cold.shape.getStructuredInventory(cold.type, (cost, units) => {
+    receipt[cost] += units;
+    return stop;
+  });
+  assert.ok(offered.kind === "complete" && offered.value.properties.mayHaveRows);
+  const inventory = offered.value.properties;
+  assert.deepEqual(completedValues(), [], "an inventory must not complete the unopened native property values");
+  assert.equal(native.resolvedProperties, undefined);
+  receipt = row;
+  const first = inventory.next();
+  assert.ok(first.kind === "complete" && first.value?.name === "field0");
+  assert.deepEqual(completedValues(), ["field0"]);
+  const original = { resource: "next actual property" };
+  stop = original;
+  const refused = inventory.next();
+  assert.ok(refused.kind === "refused" && refused.stop === original);
+  const beforeRetry = { ...row };
+  stop = null;
+  assert.deepEqual(inventory.next(), { kind: "refused", stop: original });
+  assert.deepEqual(row, beforeRetry);
+  assert.deepEqual(completedValues(), ["field0"]);
+  assert.equal(native.resolvedProperties, undefined, "a partial cursor is not a completed native vector");
+
+  const whole = open(width, false);
+  const full = { work: 0, retained: 0 };
+  const complete = whole.shape.getStructuredInventory<never>(whole.type, (cost, units) => { full[cost] += units; return null; });
+  assert.ok(complete.kind === "complete");
+  const selected: TypePropertyInfo[] = [];
+  while (true) {
+    const next: TypePropertyRead<never> = complete.value.properties.next();
+    assert.equal(next.kind, "complete");
+    if (next.value === null) break;
+    selected.push(next.value);
+  }
+  assert.deepEqual(selected.map(property => property.name), Array.from({ length: width }, (_, index) => `field${index}`));
+  const ordinary = Checker_GetPropertiesOfType(whole.owner, whole.type);
+  assert.equal(ordinary.length, width);
+  assert.equal(selected.every((property, index) => ordinary[index] === property.symbol), true);
+
+  const named = open(width, true);
+  assert.ok(named.access);
+  const namedCost = { work: 0, retained: 0 };
+  const read = named.checker.acquireResolvedPropertyAccess(named.access, (cost, units) => { namedCost[cost] += units; return null; });
+  assert.ok(read.kind === "complete" && read.value.kind === "member" && read.value.property?.name === "field0");
+  assert.ok(full.work > header.work + row.work && full.work > namedCost.work);
+  context.diagnostic(`${width} properties: setup ${header.work}/${header.retained}, first value ${row.work}/${row.retained}, full ${full.work}/${full.retained}, named ${namedCost.work}/${namedCost.retained} work/retained`);
 });
 
 test("spread iteration subjects expose the checker's own element type in arrays and calls", () => {

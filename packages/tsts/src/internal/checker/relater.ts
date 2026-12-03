@@ -1,4 +1,5 @@
 import type { bool, byte, int, uint } from "../../go/scalars.js";
+import { admitNativeChecker } from "./resource-admission.js";
 import { observeBackingDiagnostic, observePublishedDiagnostic, withBackingWriteFit } from "./checker/backing-constraint-evidence.js";
 import type { GoConstraint, GoMap, GoPtr, GoSlice } from "../../go/compat.js";
 import { NewGoStructMap } from "../../go/compat.js";
@@ -3807,6 +3808,7 @@ export function Checker_getMinArgumentCount(receiver: GoPtr<Checker>, signature:
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/relater.go::method::Checker.getMinArgumentCountEx","kind":"method","status":"implemented","sigHash":"a1b090713b00c6c797070c857d196d11adfe8b3a93c14c6f875ad279970361b4","bodyHash":"bebcda3a594dbb3eb0ba0c6fafa013132338dd8311a9d4844d5b03726cbedb0d"}
+ * @tsgo-override {"category":"runtime-performance","allow":["body"],"reason":"Admit the reached rest, tuple and void omission rows before reading them under the caller's native acquisition."}
  *
  * Go source:
  * func (c *Checker) getMinArgumentCountEx(signature *Signature, flags MinArgumentCountFlags) int {
@@ -3851,15 +3853,23 @@ export function Checker_getMinArgumentCount(receiver: GoPtr<Checker>, signature:
  * }
  */
 export function Checker_getMinArgumentCountEx(receiver: GoPtr<Checker>, signature: GoPtr<Signature>, flags: MinArgumentCountFlags): int {
+  admitNativeChecker(receiver, "work");
   const strongArityForUntypedJS = flags & MinArgumentCountFlagsStrongArityForUntypedJS;
   const voidIsNonOptional = flags & MinArgumentCountFlagsVoidIsNonOptional;
   if (voidIsNonOptional !== 0 || signature!.resolvedMinArgumentCount === -1) {
     let minArgumentCount = -1;
     if (signatureHasRestParameter(signature)) {
+      admitNativeChecker(receiver, "work");
       const restType = Checker_getTypeOfSymbol(receiver, signature!.parameters[signature!.parameters.length - 1]);
       if (isTupleType(restType)) {
         const tupleType = Type_TargetTupleType(restType);
-        const firstOptionalIndex = FindIndex(tupleType!.elementInfos, (info: TupleElementInfo) => (info.flags & ElementFlagsRequired) === 0);
+        let firstOptionalIndex = -1;
+        for (let index = 0; index < tupleType!.elementInfos.length; index += 1) {
+          admitNativeChecker(receiver, "work");
+          if ((tupleType!.elementInfos[index]!.flags & ElementFlagsRequired) !== 0) continue;
+          firstOptionalIndex = index;
+          break;
+        }
         const requiredCount = firstOptionalIndex < 0 ? tupleType!.fixedLength : firstOptionalIndex;
         if (requiredCount > 0) {
           minArgumentCount = signature!.parameters.length - 1 + requiredCount;
@@ -3876,8 +3886,19 @@ export function Checker_getMinArgumentCountEx(receiver: GoPtr<Checker>, signatur
       return minArgumentCount;
     }
     for (let i = minArgumentCount - 1; i >= 0; i--) {
+      admitNativeChecker(receiver, "work");
       const t = Checker_getTypeAtPosition(receiver, signature, i);
-      if (!someType(t, (t: GoPtr<Type>) => (t!.flags & TypeFlagsVoid) !== 0)) {
+      let hasVoid = (t!.flags & TypeFlagsVoid) !== 0;
+      if ((t!.flags & TypeFlagsUnion) !== 0) {
+        const choices = Type_Types(t);
+        for (let index = 0; index < choices.length; index += 1) {
+          admitNativeChecker(receiver, "work");
+          if ((choices[index]!.flags & TypeFlagsVoid) === 0) continue;
+          hasVoid = true;
+          break;
+        }
+      }
+      if (!hasVoid) {
         break;
       }
       minArgumentCount = i;
@@ -4732,27 +4753,44 @@ export function Checker_findMatchingSignatures(receiver: GoPtr<Checker>, signatu
       return undefined!;
     }
     for (let i = 1; i < signatureLists.length; i++) {
+      admitNativeChecker(receiver, "work");
       if (Checker_findMatchingSignature(receiver, signatureLists[i]!, signature, false as bool, false as bool, false as bool) === undefined) {
         return undefined!;
       }
     }
+    admitNativeChecker(receiver, "retained", 2);
     return [signature];
   }
   let result: GoSlice<GoPtr<Signature>> = undefined!;
-  for (let i = 0; i < signatureLists.length; i++) {
+  for (let index = 0; index < signatureLists.length; index++) {
     let match: GoPtr<Signature>;
-    if (i === listIndex) {
+    if (index === listIndex) {
       match = signature;
     } else {
-      match = Checker_findMatchingSignature(receiver, signatureLists[i]!, signature, false as bool, false as bool, true as bool);
+      admitNativeChecker(receiver, "work");
+      const signatures = signatureLists[index]!;
+      match = Checker_findMatchingSignature(receiver, signatures, signature, false as bool, false as bool, true as bool);
       if (match === undefined) {
-        match = Checker_findMatchingSignature(receiver, signatureLists[i]!, signature, true as bool, false as bool, true as bool);
+        match = Checker_findMatchingSignature(receiver, signatures, signature, true as bool, false as bool, true as bool);
       }
     }
     if (match === undefined) {
       return undefined!;
     }
-    result = AppendIfUnique(result ?? [], match);
+    if (result === undefined) {
+      admitNativeChecker(receiver, "retained", 2);
+      result = [match];
+    } else {
+      let matchIndex = 0;
+      for (; matchIndex < result.length; matchIndex++) {
+        admitNativeChecker(receiver, "work");
+        if (result[matchIndex] === match) break;
+      }
+      if (matchIndex === result.length) {
+        admitNativeChecker(receiver, "retained");
+        result.push(match);
+      }
+    }
   }
   return result;
 }
@@ -4775,9 +4813,11 @@ export function Checker_findMatchingSignature(receiver: GoPtr<Checker>, signatur
   const compareTypes: (s: GoPtr<Type>, t: GoPtr<Type>) => Ternary = partialMatch
     ? (s: GoPtr<Type>, t: GoPtr<Type>) => Checker_compareTypesSubtypeOf(receiver, s, t)
     : (s: GoPtr<Type>, t: GoPtr<Type>) => Checker_compareTypesIdentical(receiver, s, t);
-  for (const s of (signatureList ?? [])) {
-    if (Checker_compareSignaturesIdentical(receiver, s, signature, partialMatch, ignoreThisTypes, ignoreReturnTypes, compareTypes) !== 0) {
-      return s;
+  for (let index = 0; index < (signatureList?.length ?? 0); index++) {
+    admitNativeChecker(receiver, "work");
+    const candidate = signatureList[index];
+    if (Checker_compareSignaturesIdentical(receiver, candidate, signature, partialMatch, ignoreThisTypes, ignoreReturnTypes, compareTypes) !== 0) {
+      return candidate;
     }
   }
   return undefined;
@@ -4863,6 +4903,7 @@ export function Checker_compareSignaturesIdentical(receiver: GoPtr<Checker>, sou
   if (tgtTpLen !== 0) {
     const mapper = newTypeMapper(source!.typeParameters, target!.typeParameters);
     for (let i = 0; i < tgtTpLen; i++) {
+      admitNativeChecker(receiver, "work");
       const s = source!.typeParameters![i];
       const t = target!.typeParameters![i];
       if (!(s === t ||
@@ -4889,6 +4930,7 @@ export function Checker_compareSignaturesIdentical(receiver: GoPtr<Checker>, sou
   }
   const paramCount = Checker_getParameterCount(receiver, target);
   for (let i = 0; i < paramCount; i++) {
+    admitNativeChecker(receiver, "work");
     const s = Checker_getTypeAtPosition(receiver, src, i);
     const t = Checker_getTypeAtPosition(receiver, target, i);
     const related = compareTypes(t, s);
@@ -4984,6 +5026,7 @@ export function Checker_compareTypeParametersIdentical(receiver: GoPtr<Checker>,
   }
   const mapper = newTypeMapper(targetParams, sourceParams);
   for (let i = 0; i < srcLen; i++) {
+    admitNativeChecker(receiver, "work");
     const source = sourceParams![i];
     const target = targetParams![i];
     if (source === target) {

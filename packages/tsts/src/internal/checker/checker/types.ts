@@ -1,8 +1,9 @@
 import type { bool, byte, int } from "../../../go/scalars.js";
+import { admitNativeChecker, markNativeCheckerProvisional } from "../resource-admission.js";
 import type { LiteralSpreadSite, LiteralPartialSite } from "../types.js";
 import { LiteralCreation } from "./literal-creation.js";
 import type { LiteralConstructionOwner } from "./literal-creation.js";
-import { sourceTypeAnswer } from "./source-type-answers.js";
+import { completedAnnotationSource, retainErrorOperandSource, sourceTypeAnswer } from "./source-type-answers.js";
 import type { SourceTypeAnswerOutput } from "./source-type-answers.js";
 import type { GoMap, GoPtr, GoSeq, GoSlice } from "../../../go/compat.js";
 import { NewGoStructMap } from "../../../go/compat.js";
@@ -100,7 +101,7 @@ import { Checker_reportTypeNotIterableError, Checker_addDeferredDiagnostic, Chec
 import { Checker_getPropertyNameForKnownSymbolName, Checker_getTypeOfInitializer, Checker_includeUndefinedInIndexSignature, Checker_isConstantReference } from "../flow.js";
 import { Checker_checkSourceElement, Checker_checkSourceElements, Checker_error, Checker_errorOrSuggestion, keyBuilder_writeByte, keyBuilder_writeInt, Checker_findMixins } from "./support.js";
 import { Checker_TypeToString, Checker_TypeToStringEx, Checker_symbolToString } from "../printer.js";
-import { Checker_checkGrammarForGenerator, Checker_checkGrammarFunctionLikeDeclaration, Checker_checkGrammarObjectLiteralExpression, Checker_checkGrammarTypeOperatorNode, Checker_checkGrammarRegularExpressionLiteral, Checker_grammarErrorOnNode, Checker_checkGrammarTaggedTemplateChain, Checker_checkGrammarTypeArguments, Checker_checkGrammarMethod, Checker_grammarErrorAtPos, Checker_checkGrammarMappedType } from "../grammarchecks.js";
+import { Checker_checkGrammarForGenerator, Checker_checkGrammarFunctionLikeDeclaration, Checker_checkGrammarObjectLiteralExpression, Checker_checkGrammarTypeOperatorNode, Checker_checkGrammarRegularExpressionLiteral, Checker_grammarErrorForTypeNode, Checker_grammarErrorOnNode, Checker_checkGrammarTaggedTemplateChain, Checker_checkGrammarTypeArguments, Checker_checkGrammarMethod, Checker_grammarErrorAtPos, Checker_checkGrammarMappedType } from "../grammarchecks.js";
 import type { LinkStore } from "../../core/linkstore.js";
 import { LinkStore_Get, LinkStore_TryGet } from "../../core/linkstore.js";
 import { Checker_isYieldIteratorResult, Checker_isReturnIteratorResult, Checker_errorAndMaybeSuggestAwait, Checker_checkExpressionEx, Checker_checkExpression, Checker_checkExpressionForMutableLocation, Checker_checkExpressionCached, Checker_checkExpressionCachedEx, Checker_checkNodeDeferred, Checker_checkReturnExpression, Checker_getCombinedNodeFlagsCached, Checker_getContextNode, Checker_functionHasImplicitReturn, Checker_findContextualNode } from "./syntax-checking.js";
@@ -216,8 +217,8 @@ function emptyUnionOrIntersectionData(types: GoSlice<GoPtr<Type>>): UnionOrInter
   const data = emptyStructuredData() as unknown as UnionOrIntersectionType & MutableEmbedded<StructuredType>;
   data.__tsgoEmbedded0 = data as unknown as StructuredType;
   data.types = types;
-  data.propertyCache = goNilMap<string, GoPtr<Symbol>>();
-  data.propertyCacheWithoutFunctionPropertyAugment = goNilMap<string, GoPtr<Symbol>>();
+  data.propertyCache = goNilMap();
+  data.propertyCacheWithoutFunctionPropertyAugment = goNilMap();
   data.resolvedProperties = undefined as unknown as GoSlice<GoPtr<Symbol>>;
   return data;
 }
@@ -449,18 +450,18 @@ export function Checker_checkTupleType(receiver: GoPtr<Checker>, node: GoPtr<Nod
     }
     if ((flags & ElementFlagsRest) !== 0) {
       if (seenRestElement) {
-        Checker_grammarErrorOnNode(receiver, e, diagnosticsMessages.A_rest_element_cannot_follow_another_rest_element);
+        Checker_grammarErrorForTypeNode(receiver, node, e, false, diagnosticsMessages.A_rest_element_cannot_follow_another_rest_element);
         break;
       }
       seenRestElement = true;
     } else if ((flags & ElementFlagsOptionalFlag) !== 0) {
       if (seenRestElement) {
-        Checker_grammarErrorOnNode(receiver, e, diagnosticsMessages.An_optional_element_cannot_follow_a_rest_element);
+        Checker_grammarErrorForTypeNode(receiver, node, e, false, diagnosticsMessages.An_optional_element_cannot_follow_a_rest_element);
         break;
       }
       seenOptionalElement = true;
     } else if ((flags & ElementFlagsRequired) !== 0 && seenOptionalElement) {
-      Checker_grammarErrorOnNode(receiver, e, diagnosticsMessages.A_required_element_cannot_follow_an_optional_element);
+      Checker_grammarErrorForTypeNode(receiver, node, e, false, diagnosticsMessages.A_required_element_cannot_follow_an_optional_element);
       break;
     }
   }
@@ -2067,6 +2068,7 @@ export function getKnownIteratorMethodTypeParameterBindings(
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.getTypeOfExpression","kind":"method","status":"implemented","sigHash":"cb8c5ef58147a16d026eee278f23649ef67438dec7f2797964308f606784e71c","bodyHash":"0d4788e115716f7e3c46025eff9db5ee34e683e29fc78f755e162e8181aceb8c"}
+ * @tsgo-override {"category":"runtime-performance","allow":["body"],"reason":"Charge the existing flow cache access and retain only its complete acquired results through the shared paid cache writer."}
  *
  * Go source:
  * func (c *Checker) getTypeOfExpression(node *ast.Node) *Type {
@@ -2096,19 +2098,26 @@ export function Checker_getTypeOfExpression(receiver: GoPtr<Checker>, node: GoPt
   if (quickType !== undefined) {
     return quickType;
   }
+  admitNativeChecker(receiver, "work");
   const cachedType = receiver!.flowTypeCache?.get(node);
   if (cachedType !== undefined) {
     return cachedType;
   }
   const startInvocationCount = receiver!.flowInvocationCount;
   const t = Checker_checkExpressionEx(receiver, node, CheckModeTypeOnly);
-  if (receiver!.flowInvocationCount !== startInvocationCount) {
-    if (receiver!.flowTypeCache === undefined) {
-      (receiver as GoPtr<Checker> & { flowTypeCache: GoMap<GoPtr<Node>, GoPtr<Type>> })!.flowTypeCache = new globalThis.Map<GoPtr<Node>, GoPtr<Type>>();
-    }
-    receiver!.flowTypeCache.set(node, t);
-  }
+  if (receiver!.flowInvocationCount !== startInvocationCount) retainFlowExpressionType(receiver!, node, t);
   return t;
+}
+
+export function retainFlowExpressionType(receiver: Checker, node: GoPtr<Node>, type: GoPtr<Type>): void {
+  if (type === undefined) return;
+  const cache = receiver.flowTypeCache;
+  admitNativeChecker(receiver, "work");
+  const prior = cache?.get(node);
+  if (prior === type) return;
+  if (prior === undefined) admitNativeChecker(receiver, "retained", cache === undefined ? 2 : 1);
+  markNativeCheckerProvisional(receiver);
+  (receiver.flowTypeCache ??= new Map()).set(node, type);
 }
 
 /**
@@ -3205,7 +3214,11 @@ export function Checker_checkConditionalExpression(receiver: GoPtr<Checker>, nod
   Checker_checkTestingKnownTruthyCallableOrAwaitableOrEnumMemberType(receiver, cond!.Condition, t, cond!.WhenTrue);
   const type1 = Checker_checkExpressionEx(receiver, cond!.WhenTrue, checkMode, constructionOwner);
   const type2 = Checker_checkExpressionEx(receiver, cond!.WhenFalse, checkMode, constructionOwner);
-  return Checker_getUnionTypeEx(receiver, [type1, type2], UnionReductionSubtype, undefined, undefined);
+  const result = Checker_getUnionTypeEx(receiver, [type1, type2], UnionReductionSubtype, undefined, undefined);
+  if (result === receiver!.errorType)
+    retainErrorOperandSource(receiver!, node, checkMode, type1 === result ? cond!.WhenTrue : undefined,
+      type2 === result ? cond!.WhenFalse : undefined);
+  return result;
 }
 
 /**
@@ -5270,6 +5283,7 @@ export function Checker_getTypeFromBindingPattern(receiver: GoPtr<Checker>, patt
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.getTypeFromObjectBindingPattern","kind":"method","status":"implemented","sigHash":"65d50e43e8789b02c71fe04b3d2f247329d171d38300c8a63e187953e69c12e1","bodyHash":"ddf110f859754a750d7cc60954bdf88ef735156ca55becc00d799dbf290345e7"}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"R5-29 retains the actual binding element and native key in the completed synthetic member links, without modifying type selection, cache lifetime or declarations."}
  *
  * Go source:
  * func (c *Checker) getTypeFromObjectBindingPattern(pattern *ast.Node, includePatternInType bool, reportErrors bool) *Type {
@@ -5325,7 +5339,10 @@ export function Checker_getTypeFromObjectBindingPattern(receiver: GoPtr<Checker>
     const text = getPropertyNameFromType(exprType);
     const flags = (SymbolFlagsProperty | (Node_Initializer(e) !== undefined ? SymbolFlagsOptional : 0)) as SymbolFlags;
     const symbol = Checker_newSymbol(receiver, flags, text);
-    LinkStore_Get(receiver!.valueSymbolLinks, symbol)!.resolvedType = Checker_getTypeFromBindingElement(receiver, e, includePatternInType, reportErrors);
+    const links = LinkStore_Get(receiver!.valueSymbolLinks, symbol)!;
+    links.resolvedType = Checker_getTypeFromBindingElement(receiver, e, includePatternInType, reportErrors);
+    if (e !== undefined && exprType !== undefined && links.resolvedType !== undefined)
+      links.bindingPattern = Object.freeze({ element: e, keyType: exprType });
     members.set(symbol!.Name, symbol);
   }
   const indexInfos = stringIndexInfo !== undefined ? [stringIndexInfo] : [];
@@ -6235,6 +6252,7 @@ export function Checker_popTypeResolution(receiver: GoPtr<Checker>): bool {
  * }
  */
 export function Checker_getPropertiesOfType(receiver: GoPtr<Checker>, t: GoPtr<Type>): GoSlice<GoPtr<Symbol>> {
+  admitNativeChecker(receiver, "work");
   t = Checker_getReducedApparentType(receiver, t);
   if ((t!.flags & TypeFlagsUnionOrIntersection) !== 0) {
     return Checker_getPropertiesOfUnionOrIntersectionType(receiver, t);
@@ -6291,27 +6309,63 @@ export function Checker_getPropertiesOfObjectType(receiver: GoPtr<Checker>, t: G
  * }
  */
 export function Checker_getPropertiesOfUnionOrIntersectionType(receiver: GoPtr<Checker>, t: GoPtr<Type>): GoSlice<GoPtr<Symbol>> {
+  admitNativeChecker(receiver, "work");
   const d = Type_AsUnionOrIntersectionType(t);
   if (d!.resolvedProperties === undefined) {
-    const checked: orderedSet<string> = { valuesByKey: new globalThis.Map(), values: [] };
-    let props: GoSlice<GoPtr<Symbol>> = [];
-    for (const current of d!.types) {
-      for (const prop of Checker_getPropertiesOfType(receiver, current)) {
-        if (!orderedSet_contains(checked, prop!.Name)) {
-          orderedSet_add(checked, prop!.Name);
-          const combinedProp = Checker_getPropertyOfUnionOrIntersectionType(receiver, t, prop!.Name, (t!.flags & TypeFlagsIntersection) !== 0);
-          if (combinedProp !== undefined) {
-            props = [...props, combinedProp];
-          }
-        }
-      }
-      if ((t!.flags & TypeFlagsUnion) !== 0 && Checker_getIndexInfosOfType(receiver, current).length === 0) {
-        break;
-      }
+    admitNativeChecker(receiver, "retained");
+    markNativeCheckerProvisional(receiver);
+    const props: GoSlice<GoPtr<Symbol>> = [];
+    for (const property of Checker_iteratePropertiesOfUnionOrIntersectionType(receiver, t, d!)) {
+      admitNativeChecker(receiver, "retained");
+      props.push(property);
     }
     d!.resolvedProperties = props;
   }
   return d!.resolvedProperties;
+}
+
+function* borrowPropertySymbols(receiver: GoPtr<Checker>, properties: readonly GoPtr<Symbol>[]): Generator<Symbol, void> {
+  for (let position = 0; position < properties.length; position += 1) {
+    admitNativeChecker(receiver, "work");
+    const property = properties[position];
+    if (property === undefined) throw new Error("A native property inventory requires an actual symbol at each ordinal.");
+    yield property;
+  }
+}
+
+function* iteratePropertiesOfType(receiver: GoPtr<Checker>, type: GoPtr<Type>): Generator<Symbol, void> {
+  admitNativeChecker(receiver, "work");
+  const effective = Checker_getReducedApparentType(receiver, type);
+  const composite = Type_AsUnionOrIntersectionType(effective);
+  if (composite === undefined) yield* borrowPropertySymbols(receiver, Checker_getPropertiesOfObjectType(receiver, effective));
+  else yield* Checker_iteratePropertiesOfUnionOrIntersectionType(receiver, effective, composite);
+}
+
+export function* Checker_iteratePropertiesOfUnionOrIntersectionType(receiver: GoPtr<Checker>, type: GoPtr<Type>,
+  composite: UnionOrIntersectionType): Generator<Symbol, void> {
+  const completed = composite.resolvedProperties;
+  if (completed !== undefined) {
+    yield* borrowPropertySymbols(receiver, completed);
+    return;
+  }
+  admitNativeChecker(receiver, "retained", 3);
+  const seen: orderedSet<string> = { valuesByKey: new globalThis.Map(), values: [] };
+  const constituents = composite.types;
+  for (let position = 0; position < constituents.length; position += 1) {
+    admitNativeChecker(receiver, "work");
+    const constituent = constituents[position];
+    for (const property of iteratePropertiesOfType(receiver, constituent)) {
+      const name = property.Name;
+      admitNativeChecker(receiver, "work", name.length);
+      if (orderedSet_contains(seen, name)) continue;
+      admitNativeChecker(receiver, "retained", 2);
+      orderedSet_add(seen, name);
+      markNativeCheckerProvisional(receiver);
+      const selected = Checker_getPropertyOfUnionOrIntersectionType(receiver, type, name, (type!.flags & TypeFlagsIntersection) !== 0);
+      if (selected !== undefined) yield selected;
+    }
+    if ((type!.flags & TypeFlagsUnion) !== 0 && Checker_getIndexInfosOfType(receiver, constituent).length === 0) break;
+  }
 }
 
 /**
@@ -7037,10 +7091,14 @@ export function Checker_getLowerBoundOfKeyType(receiver: GoPtr<Checker>, t: GoPt
   }
   if ((t!.flags & TypeFlagsIntersection) !== 0) {
     const types = Type_Types(t);
-    if (types.length === 2 && (types[0]!.flags & (TypeFlagsString | TypeFlagsNumber | TypeFlagsBigInt)) !== 0 && types[1] === receiver!.emptyTypeLiteralType) {
-      return t;
+    if (types.length === 2) {
+      admitNativeChecker(receiver, "work");
+      if ((types[0]!.flags & (TypeFlagsString | TypeFlagsNumber | TypeFlagsBigInt)) !== 0) {
+        admitNativeChecker(receiver, "work");
+        if (types[1] === receiver!.emptyTypeLiteralType) return t;
+      }
     }
-    return Checker_getIntersectionType(receiver, core.SameMap(types, (ty: GoPtr<Type>): GoPtr<Type> => Checker_getLowerBoundOfKeyType(receiver, ty)));
+    return Checker_getIntersectionType(receiver, mapNativeTypeMembers(receiver, types, value => Checker_getLowerBoundOfKeyType(receiver, value), () => true));
   }
   return t;
 }
@@ -7316,15 +7374,22 @@ export function Checker_getReducedType(receiver: GoPtr<Checker>, t: GoPtr<Type>)
       if (resolvedReducedType !== undefined) {
         return resolvedReducedType;
       }
+      markNativeCheckerProvisional(receiver);
       const reducedType = Checker_getReducedUnionType(receiver, t);
       Type_AsUnionType(t)!.resolvedReducedType = reducedType;
       return reducedType;
     }
   } else if ((t!.flags & TypeFlagsIntersection) !== 0) {
     if ((t!.objectFlags & ObjectFlagsIsNeverIntersectionComputed) === 0) {
+      markNativeCheckerProvisional(receiver);
       t!.objectFlags |= ObjectFlagsIsNeverIntersectionComputed;
-      if (core.Some(Checker_getPropertiesOfUnionOrIntersectionType(receiver, t), (prop) => Checker_isNeverReducedProperty(receiver, prop))) {
-        t!.objectFlags |= ObjectFlagsIsNeverIntersection;
+      const properties = Checker_getPropertiesOfUnionOrIntersectionType(receiver, t);
+      for (let position = 0; position < properties.length; position += 1) {
+        admitNativeChecker(receiver, "work");
+        if (Checker_isNeverReducedProperty(receiver, properties[position])) {
+          t!.objectFlags |= ObjectFlagsIsNeverIntersection;
+          break;
+        }
       }
     }
     if ((t!.objectFlags & ObjectFlagsIsNeverIntersection) !== 0) {
@@ -7351,15 +7416,40 @@ export function Checker_getReducedType(receiver: GoPtr<Checker>, t: GoPtr<Type>)
  * }
  */
 export function Checker_getReducedUnionType(receiver: GoPtr<Checker>, unionType: GoPtr<Type>): GoPtr<Type> {
-  const reducedTypes = core.SameMap(Type_Types(unionType), (t) => Checker_getReducedType(receiver, t));
-  if (core.Same(reducedTypes, Type_Types(unionType))) {
-    return unionType;
-  }
-  const reduced = Checker_getUnionType(receiver, reducedTypes);
+  const constituents = Type_Types(unionType);
+  const changed = mapNativeTypeMembers(receiver, constituents, value => Checker_getReducedType(receiver, value), () => true);
+  if (changed === constituents) return unionType;
+  const reduced = Checker_getUnionType(receiver, changed);
   if ((reduced!.flags & TypeFlagsUnion) !== 0) {
     Type_AsUnionType(reduced)!.resolvedReducedType = reduced;
   }
   return reduced;
+}
+
+export function mapNativeTypeMembers(receiver: GoPtr<Checker>, constituents: GoSlice<GoPtr<Type>>,
+  map: (value: GoPtr<Type>) => GoPtr<Type>, keep: (value: GoPtr<Type>) => boolean): GoSlice<GoPtr<Type>> {
+  let changed: GoSlice<GoPtr<Type>> | undefined;
+  for (let position = 0; position < constituents.length; position += 1) {
+    admitNativeChecker(receiver, "work");
+    const original = constituents[position];
+    const mapped = map(original);
+    const retained = keep(mapped);
+    if (changed !== undefined) {
+      if (retained) {
+        admitNativeChecker(receiver, "retained");
+        changed.push(mapped);
+      }
+    } else if (mapped !== original || !retained) {
+      admitNativeChecker(receiver, "retained", 1 + position + (retained ? 1 : 0));
+      changed = [];
+      for (let prefix = 0; prefix < position; prefix += 1) {
+        admitNativeChecker(receiver, "work");
+        changed.push(constituents[prefix]);
+      }
+      if (retained) changed.push(mapped);
+    }
+  }
+  return changed ?? constituents;
 }
 
 /**
@@ -7375,6 +7465,7 @@ export function Checker_getReducedUnionType(receiver: GoPtr<Checker>, unionType:
  * }
  */
 export function Checker_getReducedApparentType(receiver: GoPtr<Checker>, t: GoPtr<Type>): GoPtr<Type> {
+  admitNativeChecker(receiver, "work");
   return Checker_getReducedType(receiver, Checker_getApparentType(receiver, Checker_getReducedType(receiver, t)));
 }
 
@@ -9679,11 +9770,14 @@ export function Checker_getTypeFromConditionalTypeNode(receiver: GoPtr<Checker>,
       instantiations: undefined as unknown as GoMap<CacheHashKey, GoPtr<Type>>,
       alias,
     };
-    links!.resolvedType = Checker_getConditionalType(receiver, root, undefined, false, undefined);
+    const result = Checker_getConditionalType(receiver, root, undefined, false, undefined);
     if (outerTypeParameters.length !== 0) {
+      const key = getConditionalTypeKey(receiver, outerTypeParameters, undefined, false);
+      admitNativeChecker(receiver, "retained", 2);
       root.instantiations = NewGoStructMap();
-      root.instantiations.set(getConditionalTypeKey(outerTypeParameters, undefined, false), links!.resolvedType);
+      root.instantiations.set(key, result);
     }
+    links!.resolvedType = result;
   }
   return links!.resolvedType;
 }
@@ -9845,14 +9939,17 @@ export function Checker_getConditionalType(receiver: GoPtr<Checker>, root: GoPtr
 
 export function Checker_getConditionalTypeWithCapture(receiver: GoPtr<Checker>, root: GoPtr<ConditionalRoot>, mapper: GoPtr<TypeMapper>, forConstraint: bool, alias: GoPtr<TypeAlias>, capture: ExtensionConditionalCapture | undefined): GoPtr<Type> {
   let result: GoPtr<Type> = undefined;
-  let extraTypes: GoSlice<GoPtr<Type>> = [];
+  let extraTypes: GoSlice<GoPtr<Type>> | undefined;
   let tailCount = 0;
   for (;;) {
+    admitNativeChecker(receiver, "work");
     if (tailCount === 1000) {
       Checker_error(receiver, receiver!.currentNode, diagnosticsMessages.Type_instantiation_is_excessively_deep_and_possibly_infinite);
       return receiver!.errorType;
     }
+    markNativeCheckerProvisional(receiver);
     const checkType = Checker_instantiateType(receiver, Checker_getActualTypeVariable(receiver, root!.checkType), mapper);
+    admitNativeChecker(receiver, "work");
     const extendsType = Checker_instantiateType(receiver, root!.extendsType, mapper);
     if (checkType === receiver!.errorType || extendsType === receiver!.errorType) {
       return receiver!.errorType;
@@ -9861,6 +9958,7 @@ export function Checker_getConditionalTypeWithCapture(receiver: GoPtr<Checker>, 
       return receiver!.wildcardType;
     }
 
+    admitNativeChecker(receiver, "work");
     const rootNode = AsConditionalTypeNode(root!.node)!;
     const checkTypeNode = SkipTypeParentheses(rootNode.CheckType);
     const extendsTypeNode = SkipTypeParentheses(rootNode.ExtendsType);
@@ -9869,8 +9967,9 @@ export function Checker_getConditionalTypeWithCapture(receiver: GoPtr<Checker>, 
       (Node_Elements(checkTypeNode) ?? []).length === (Node_Elements(extendsTypeNode) ?? []).length;
     const checkTypeDeferred = Checker_isDeferredType(receiver, checkType, checkTuples);
     let combinedMapper: GoPtr<TypeMapper> = undefined;
-    if (root!.inferTypeParameters.length !== 0) {
-      const context = Checker_newInferenceContext(receiver, root!.inferTypeParameters, undefined, InferenceFlagsNone, undefined as unknown as TypeComparer);
+    const inferredParameters = root!.inferTypeParameters;
+    if (inferredParameters.length !== 0) {
+      const context = Checker_newInferenceContext(receiver, inferredParameters, undefined, InferenceFlagsNone, undefined);
       if (mapper !== undefined) {
         context!.nonFixingMapper = Checker_combineTypeMappers(receiver, context!.nonFixingMapper, mapper);
       }
@@ -9895,11 +9994,17 @@ export function Checker_getConditionalTypeWithCapture(receiver: GoPtr<Checker>, 
               Checker_isTypeAssignableTo(receiver, t, Checker_getPermissiveInstantiation(receiver, checkType)),
             ))
         ) {
-          capture?.record(root, "true", rootNode.TrueType, core.OrElse(combinedMapper, mapper));
-          extraTypes = [...(extraTypes ?? []), Checker_instantiateTypeWithCapture(receiver, Checker_getTypeFromTypeNode(receiver, rootNode.TrueType), core.OrElse(combinedMapper, mapper), capture)];
+          admitNativeChecker(receiver, "work");
+          admitNativeChecker(receiver, "retained", extraTypes === undefined ? 2 : 1);
+          const trueNode = rootNode.TrueType;
+          const trueMapper = core.OrElse(combinedMapper, mapper);
+          capture?.record(root, "true", trueNode, trueMapper);
+          (extraTypes ??= []).push(Checker_instantiateTypeWithCapture(receiver, Checker_getTypeFromTypeNode(receiver, trueNode), trueMapper, capture));
         }
-        capture?.record(root, "false", rootNode.FalseType, mapper);
-        const falseType = Checker_getTypeFromTypeNode(receiver, rootNode.FalseType);
+        admitNativeChecker(receiver, "work");
+        const falseNode = rootNode.FalseType;
+        capture?.record(root, "false", falseNode, mapper);
+        const falseType = Checker_getTypeFromTypeNode(receiver, falseNode);
         if ((falseType!.flags & TypeFlagsConditional) !== 0) {
           const newRoot = Type_AsConditionalType(falseType)!.root;
           if (newRoot!.node!.Parent === root!.node && (!newRoot!.isDistributive || newRoot!.checkType === root!.checkType)) {
@@ -9924,9 +10029,11 @@ export function Checker_getConditionalTypeWithCapture(receiver: GoPtr<Checker>, 
         (inferredExtendsType!.flags & TypeFlagsAnyOrUnknown) !== 0 ||
         Checker_isTypeAssignableTo(receiver, Checker_getRestrictiveInstantiation(receiver, checkType), Checker_getRestrictiveInstantiation(receiver, inferredExtendsType))
       ) {
-        const trueType = Checker_getTypeFromTypeNode(receiver, rootNode.TrueType);
+        admitNativeChecker(receiver, "work");
+        const trueNode = rootNode.TrueType;
+        const trueType = Checker_getTypeFromTypeNode(receiver, trueNode);
         const trueMapper = core.OrElse(combinedMapper, mapper);
-        capture?.record(root, "true", rootNode.TrueType, trueMapper);
+        capture?.record(root, "true", trueNode, trueMapper);
         const [tailRoot, tailMapper] = Checker_getTailRecursionRoot(receiver, trueType, trueMapper);
         if (tailRoot !== undefined) {
           root = tailRoot;
@@ -9950,8 +10057,10 @@ export function Checker_getConditionalTypeWithCapture(receiver: GoPtr<Checker>, 
     }
     break;
   }
-  if (extraTypes.length !== 0) {
-    return Checker_getUnionType(receiver, [...extraTypes, result]);
+  if (extraTypes !== undefined) {
+    admitNativeChecker(receiver, "retained");
+    extraTypes.push(result);
+    return Checker_getUnionType(receiver, extraTypes);
   }
   return result;
 }
@@ -10571,6 +10680,7 @@ export function Checker_isReducibleIntersection(receiver: GoPtr<Checker>, t: GoP
  * }
  */
 export function Checker_newType(receiver: GoPtr<Checker>, flags: TypeFlags, objectFlags: ObjectFlags, data: TypeData): GoPtr<Type> {
+  admitNativeChecker(receiver, "retained");
   receiver!.TypeCount++;
   const t: GoPtr<Type> = {
     flags,
@@ -11569,27 +11679,14 @@ export function Checker_mapTypeEx(receiver: GoPtr<Checker>, t: GoPtr<Type>, f: (
   if (u!.origin !== undefined && (u!.origin!.flags & TypeFlagsUnion) !== 0) {
     types = Type_Types(u!.origin);
   }
-  let changed = false;
-  const mappedTypes: GoSlice<GoPtr<Type>> = [];
-  for (const s of (types ?? [])) {
-    let mapped: GoPtr<Type>;
-    if ((s!.flags & TypeFlagsUnion) !== 0) {
-      mapped = Checker_mapTypeEx(receiver, s, f, noReductions);
-    } else {
-      mapped = f(s);
-    }
-    if (mapped !== s) {
-      changed = true;
-    }
-    if (mapped !== undefined) {
-      mappedTypes.push(mapped);
-    }
-  }
-  if (changed) {
+  const original = types ?? [];
+  const mappedTypes = mapNativeTypeMembers(receiver, original, value => (value!.flags & TypeFlagsUnion) !== 0
+    ? Checker_mapTypeEx(receiver, value, f, noReductions) : f(value), value => value !== undefined);
+  if (mappedTypes !== original) {
     if (mappedTypes.length === 0) {
       return undefined;
     }
-    return Checker_getUnionTypeEx(receiver, [...mappedTypes], noReductions ? UnionReductionNone : UnionReductionLiteral, undefined, undefined);
+    return Checker_getUnionTypeEx(receiver, mappedTypes, noReductions ? UnionReductionNone : UnionReductionLiteral, undefined, undefined);
   }
   return t;
 }
@@ -11936,7 +12033,9 @@ export function Checker_UnionTypes(receiver: GoPtr<Checker>): GoSeq<GoPtr<Type>>
  */
 export function Checker_addTypesToUnion(receiver: GoPtr<Checker>, typeSet: GoSlice<GoPtr<Type>>, includes: TypeFlags, types: GoSlice<GoPtr<Type>>): [GoSlice<GoPtr<Type>>, TypeFlags] {
   let lastType: GoPtr<Type>;
-  for (const t of types) {
+  for (let index = 0; index < types.length; index += 1) {
+    admitNativeChecker(receiver, "work");
+    const t = types[index];
     if (t !== lastType) {
       if ((t!.flags & TypeFlagsUnion) !== 0) {
         const unionType = Type_AsUnionType(t)!;
@@ -12008,8 +12107,13 @@ export function Checker_addTypeToUnion(receiver: GoPtr<Checker>, typeSet: GoSlic
         includes = (includes | TypeFlagsIncludesNonWideningType) as TypeFlags;
       }
     } else {
-      const [index, ok] = slices.BinarySearchFunc(typeSet, t, CompareTypes);
+      const [index, ok] = slices.BinarySearchFunc(typeSet, t, (left, right) => {
+        admitNativeChecker(receiver, "work");
+        return CompareTypes(left, right);
+      });
       if (!ok) {
+        admitNativeChecker(receiver, "work", typeSet.length - index);
+        admitNativeChecker(receiver, "retained");
         typeSet = slices.Insert(typeSet, index, t);
       }
     }
@@ -12550,7 +12654,9 @@ export function Checker_getIntersectionTypeEx(receiver: GoPtr<Checker>, types: G
  * }
  */
 export function Checker_addTypesToIntersection(receiver: GoPtr<Checker>, typeSet: GoPtr<orderedSet<GoPtr<Type>>>, includes: TypeFlags, types: GoSlice<GoPtr<Type>>): TypeFlags {
-  for (const t of types) {
+  for (let index = 0; index < types.length; index += 1) {
+    admitNativeChecker(receiver, "work");
+    const t = types[index];
     includes = Checker_addTypeToIntersection(receiver, typeSet, includes, Checker_getRegularTypeOfLiteralType(receiver, t));
   }
   return includes;
@@ -12605,6 +12711,7 @@ export function Checker_addTypeToIntersection(receiver: GoPtr<Checker>, typeSet:
   if (Checker_IsEmptyAnonymousObjectType(receiver, t)) {
     if ((includes & TypeFlagsIncludesEmptyObject) === 0) {
       includes = (includes | TypeFlagsIncludesEmptyObject) as TypeFlags;
+      admitNativeChecker(receiver, "retained", 2);
       orderedSet_add(typeSet, t);
     }
   } else {
@@ -12624,6 +12731,7 @@ export function Checker_addTypeToIntersection(receiver: GoPtr<Checker>, typeSet:
         if ((t!.flags & TypeFlagsUnit) !== 0 && (includes & TypeFlagsUnit) !== 0) {
           includes = (includes | TypeFlagsNonPrimitive) as TypeFlags;
         }
+        admitNativeChecker(receiver, "retained", 2);
         orderedSet_add(typeSet, t);
       }
     }
@@ -14372,7 +14480,7 @@ export function Checker_getContextualType(receiver: GoPtr<Checker>, node: GoPtr<
       return Checker_getContextualTypeForInitializerExpression(receiver, node, contextFlags);
     case KindArrowFunction:
     case KindReturnStatement:
-      return Checker_getContextualTypeForReturnExpression(receiver, node, contextFlags);
+      return Checker_getContextualTypeForReturnExpression(receiver, node, contextFlags, output);
     case KindYieldExpression:
       return Checker_getContextualTypeForYieldOperand(receiver, parent, contextFlags);
     case KindAwaitExpression:
@@ -14570,6 +14678,7 @@ export function Checker_getContextualTypeForBindingElement(receiver: GoPtr<Check
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.getContextualTypeForReturnExpression","kind":"method","status":"implemented","sigHash":"eb13ac8eba4684b15ff153c085dc5d83241d38ed49605ccf23ea010da1628ea8","bodyHash":"faf35c75d4f2b9928d435d7751f429ce97a71fdb8688514b4df65050aeebc962"}
+ * @tsgo-override {"category":"extension-host","allow":["body","signature"],"reason":"Expose the completed written annotation for the actual ordinary tuple return context without changing native contextual checking.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/internal/checker/types.ts::ContextFlags)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/internal/checker/types.ts::ContextFlags,?packages/tsts/src/internal/checker/checker/source-type-answers.ts::SourceTypeAnswerOutput)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>"}
  *
  * Go source:
  * func (c *Checker) getContextualTypeForReturnExpression(node *ast.Node, contextFlags ContextFlags) *Type {
@@ -14607,7 +14716,8 @@ export function Checker_getContextualTypeForBindingElement(receiver: GoPtr<Check
  * 	return nil
  * }
  */
-export function Checker_getContextualTypeForReturnExpression(receiver: GoPtr<Checker>, node: GoPtr<Node>, contextFlags: ContextFlags): GoPtr<Type> {
+export function Checker_getContextualTypeForReturnExpression(receiver: GoPtr<Checker>, node: GoPtr<Node>, contextFlags: ContextFlags,
+  output?: SourceTypeAnswerOutput): GoPtr<Type> {
   const fn = GetContainingFunction(node);
   if (fn !== undefined) {
     let contextualReturnType = Checker_getContextualReturnType(receiver, fn, contextFlags);
@@ -14632,6 +14742,21 @@ export function Checker_getContextualTypeForReturnExpression(receiver: GoPtr<Che
           return undefined;
         }
         return Checker_getUnionType(receiver, [contextualAwaitedType, Checker_createPromiseLikeType(receiver, contextualAwaitedType)]);
+      }
+      if (output !== undefined && receiver !== undefined && (functionFlags & FunctionFlagsGenerator) === 0 && isTupleType(contextualReturnType)) {
+        admitNativeChecker(receiver, "work");
+        let annotation = Node_Type(fn);
+        while (annotation?.Kind === KindParenthesizedType) {
+          admitNativeChecker(receiver, "work");
+          annotation = Node_Type(annotation);
+        }
+        const readonly = annotation?.Kind === KindTypeOperator ? AsTypeOperatorNode(annotation) : undefined;
+        if (annotation !== undefined && (annotation.Kind === KindTupleType ||
+          readonly?.Operator === KindReadonlyKeyword && readonly.Type?.Kind === KindTupleType)
+          && completedAnnotationSource(receiver, annotation, contextualReturnType) === annotation) {
+          admitNativeChecker(receiver, "retained");
+          output.value = { type: contextualReturnType, causes: [], typeSource: annotation };
+        }
       }
       return contextualReturnType;
     }

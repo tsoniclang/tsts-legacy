@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import type { ResolvedSourceCallInfo } from "./type-checker.js";
+import type { ResolvedSourceCallInfo, ResolvedSourceElementAccessInfo, ResolvedSourcePropertyAccessInfo, TypeCheckerQueries } from "./type-checker.js";
+import type { TypePropertyInfo, TypeShapeQueries } from "./type-shape.js";
+import type { RetainedTypeAliasApplication } from "./type-applications.js";
+import type { Type } from "../internal/checker/types.js";
 import type { bool } from "../go/scalars.js";
 import type { GoPtr } from "../go/compat.js";
 import { Background } from "../go/context.js";
@@ -22,6 +25,37 @@ export function requireApplicableCallInfo(
 ): Extract<ResolvedSourceCallInfo, { readonly kind: "applicable" }> {
   assert.ok(evidence?.kind === "applicable", "The original valid call requires an actual applicable checker candidate.");
   return evidence;
+}
+
+export function propertyRows(shape: TypeShapeQueries, type: GoPtr<Type>): readonly TypePropertyInfo[] {
+  const selected = shape.getStructuredInventory(type, () => null);
+  assert.equal(selected.kind, "complete", "An actual property query has its owning checker.");
+  const inventory = selected.value.properties;
+  const rows: TypePropertyInfo[] = [];
+  while (true) {
+    const row = inventory.next();
+    assert.equal(row.kind, "complete");
+    if (row.value === null) return rows;
+    rows.push(row.value);
+  }
+}
+
+export function aliasApplication(shape: TypeShapeQueries, type: GoPtr<Type>): RetainedTypeAliasApplication | undefined {
+  const result = shape.acquireTypeAliasApplication(type, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
+}
+
+export function propertyAccess(checker: TypeCheckerQueries, node: GoPtr<Node>): GoPtr<ResolvedSourcePropertyAccessInfo> {
+  const result = checker.acquireResolvedPropertyAccess(node, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
+}
+
+export function elementAccess(checker: TypeCheckerQueries, node: GoPtr<Node>): GoPtr<ResolvedSourceElementAccessInfo> {
+  const result = checker.acquireResolvedElementAccess(node, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
 }
 
 export function createProgram(

@@ -14,6 +14,7 @@ import type {
   Type,
 } from "../types.js";
 import type { Checker } from "./state.js";
+import type { InterfaceCallApplication } from "./interface-call-application.js";
 import { journalSelectedCallEvidence } from "./selected-call-evidence-transaction.js";
 
 export interface PropertyCallCalleeEvidence {
@@ -25,6 +26,7 @@ export interface PropertyCallCalleeEvidence {
   readonly receiverType: GoPtr<Type>;
   readonly receiverSymbol?: GoPtr<Symbol>;
   readonly receiverDeclaration?: GoPtr<Node>;
+  readonly namedMethodApplication?: InterfaceCallApplication;
 }
 
 export interface ElementCallCalleeEvidence {
@@ -36,6 +38,7 @@ export interface ElementCallCalleeEvidence {
   readonly selectedElementIndex?: number;
   readonly receiverType: GoPtr<Type>;
   readonly argumentType: GoPtr<Type>;
+  readonly namedMethodApplication?: InterfaceCallApplication;
 }
 
 export function callEvidenceWantedForCallee(callee: GoPtr<Node>): boolean {
@@ -109,6 +112,7 @@ export function retainPropertyCallCalleeEvidence(
       selectedDeclaration,
     ),
     receiver: receiverEvidence,
+    ...(evidence.namedMethodApplication === undefined ? {} : { namedMethodApplication: evidence.namedMethodApplication }),
     calleeAccess: Object.freeze({
       kind: "property",
       expression: propertyAccessExpression,
@@ -157,6 +161,7 @@ export function retainElementCallCalleeEvidence(
       selectedDeclaration,
     ),
     receiver: receiverEvidence,
+    ...(evidence.namedMethodApplication === undefined ? {} : { namedMethodApplication: evidence.namedMethodApplication }),
     calleeAccess: Object.freeze({
       kind: "element",
       expression: elementAccessExpression,

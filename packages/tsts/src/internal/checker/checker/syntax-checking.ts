@@ -1,6 +1,10 @@
 import { hasExactProviderConstructorDeclarations } from "../../../extensions/provider-materialization-integration.js";
 import { LiteralConstructionOwner } from "./literal-creation.js";
 import { activeBackingCandidate, checkedComponent, withBackingConstraint } from "./backing-constraint-evidence.js";
+import { retainErrorOperandSource } from "./source-type-answers.js";
+import { retainFlowExpressionType } from "./types.js";
+import { admitNativeChecker, markNativeCheckerProvisional } from "../resource-admission.js";
+import { IsAssignmentOperator } from "../../ast/generated/predicates.js";
 import type { bool, int } from "../../../go/scalars.js";
 import type { GoPtr, GoSlice, GoMap } from "../../../go/compat.js";
 import type { Context } from "../../../go/context.js";
@@ -35,7 +39,7 @@ import {
 } from "./iteration-evidence.js";
 import type { ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
 import {
-  CheckModeInferential, CheckModeIsForSignatureHelp, CheckModeNormal, CheckModeSkipContextSensitive, CheckModeSkipGenericFunctions, InferenceFlagsSkippedGenericFunction, IterationTypeKindReturn, IterationTypeKindYield,
+  CheckModeContextual, CheckModeInferential, CheckModeIsForSignatureHelp, CheckModeNormal, CheckModeSkipContextSensitive, CheckModeSkipGenericFunctions, InferenceFlagsSkippedGenericFunction, IterationTypeKindReturn, IterationTypeKindYield,
   IterationTypeKindNext, IterationUseForOf, IterationUseForAwaitOf, IterationUseSpread,
   IterationUseYieldStar, IterationUseAsyncYieldStar,
   TypeFactsIsUndefined, TypeFactsTruthy, TypeFactsFalsy, UnusedKindLocal, UnusedKindParameter,
@@ -1420,6 +1424,7 @@ export function Checker_checkExpression(receiver: GoPtr<Checker>, node: GoPtr<No
  * }
  */
 export function Checker_checkExpressionEx(receiver: GoPtr<Checker>, node: GoPtr<Node>, checkMode: CheckMode, constructionOwner?: LiteralConstructionOwner): GoPtr<Type> {
+  markNativeCheckerProvisional(receiver);
   const saveCurrentNode = receiver!.currentNode;
   receiver!.currentNode = node;
   receiver!.instantiationCount = 0;
@@ -1428,7 +1433,7 @@ export function Checker_checkExpressionEx(receiver: GoPtr<Checker>, node: GoPtr<
   if (isConstEnumObjectType(t)) {
     Checker_checkConstEnumAccess(receiver, node, t);
   }
-  if (checkMode === CheckModeNormal && receiver!.flowLoopStack.length === 0 && IsCallOrNewExpression(node)) {
+  if ((checkMode === CheckModeNormal || checkMode === CheckModeContextual) && receiver!.flowLoopStack.length === 0 && IsCallOrNewExpression(node)) {
     Checker_finalizeResolvedCallEvidence(receiver, node, t);
   }
   receiver!.currentNode = saveCurrentNode;
@@ -2860,14 +2865,18 @@ export function Checker_checkBinaryExpression(receiver: GoPtr<Checker>, node: Go
 }
 
 function Checker_checkNonLogicalBinaryExpressionIterative(receiver: GoPtr<Checker>, node: GoPtr<Node>, checkMode: CheckMode, constructionOwner?: LiteralConstructionOwner): GoPtr<Type> {
+  admitNativeChecker(receiver, "retained");
   const binaryChain: GoPtr<Node>[] = [];
   let leftEdge: GoPtr<Node> = node;
   while (isIterativelyCheckableNonLogicalBinaryExpression(leftEdge)) {
+    admitNativeChecker(receiver, "work");
+    admitNativeChecker(receiver, "retained");
     binaryChain.push(leftEdge);
     leftEdge = AsBinaryExpression(leftEdge)!.Left;
   }
   let leftType = Checker_checkExpressionEx(receiver, leftEdge, checkMode, constructionOwner);
   for (let index = binaryChain.length - 1; index >= 0; index--) {
+    admitNativeChecker(receiver, "work");
     const current = binaryChain[index];
     const binary = AsBinaryExpression(current);
     const rightType = Checker_checkExpressionEx(receiver, binary!.Right, checkMode, constructionOwner);
@@ -2883,6 +2892,11 @@ function Checker_checkNonLogicalBinaryExpressionIterative(receiver: GoPtr<Checke
       Checker_checkConstEnumAccess(receiver, current, leftType);
     }
     receiver!.currentNode = saveCurrentNode;
+    if (receiver !== undefined && checkMode === CheckModeTypeOnly && constructionOwner === undefined
+      && receiver.flowLoopStack.length === 0 && receiver.contextualInfos.length === 0
+      && !IsAssignmentOperator(binary!.OperatorToken!.Kind) && binary!.OperatorToken!.Kind !== KindCommaToken
+      && (leftType === receiver.numberType || leftType === receiver.bigintType || leftType === receiver.stringType || leftType === receiver.booleanType))
+      retainFlowExpressionType(receiver, current, leftType);
   }
   return leftType;
 }
@@ -3151,6 +3165,7 @@ function Checker_checkBinaryLikeExpressionWithTypes(receiver: GoPtr<Checker>, le
 
 function checkBinaryLikeExpressionTypeRelation(receiver: GoPtr<Checker>, left: GoPtr<Node>, operatorToken: GoPtr<Node>, right: GoPtr<Node>, checkMode: CheckMode, errorNode: GoPtr<Node>, initialLeftType: GoPtr<Type>, initialRightType: GoPtr<Type>): GoPtr<Type> {
   const operator = operatorToken!.Kind;
+  const binary = errorNode?.Kind === KindBinaryExpression ? errorNode : undefined;
   let leftType = initialLeftType;
   let rightType = initialRightType;
   if (IsLogicalOrCoalescingBinaryOperator(operator)) {
@@ -3279,6 +3294,9 @@ function checkBinaryLikeExpressionTypeRelation(receiver: GoPtr<Checker>, left: G
       } else if (IsTypeAny(leftType) || IsTypeAny(rightType)) {
         if (Checker_isErrorType(receiver, leftType) || Checker_isErrorType(receiver, rightType)) {
           resultType = receiver!.errorType;
+          retainErrorOperandSource(receiver!, binary, checkMode,
+            leftType === receiver!.errorType && leftType === initialLeftType ? left : undefined,
+            rightType === receiver!.errorType && rightType === initialRightType ? right : undefined);
         } else {
           resultType = receiver!.anyType;
         }
@@ -3343,45 +3361,50 @@ function checkBinaryLikeExpressionTypeRelation(receiver: GoPtr<Checker>, left: G
     case KindAmpersandAmpersandToken:
     case KindAmpersandAmpersandEqualsToken: {
       let resultType = leftType;
+      let leftSource = leftType === receiver!.errorType ? left : undefined;
+      let rightSource: GoPtr<Node>;
       if (Checker_hasTypeFacts(receiver, leftType, TypeFactsTruthy)) {
         let t = leftType;
         if (!receiver!.strictNullChecks) {
           t = Checker_getBaseTypeOfLiteralType(receiver, rightType);
         }
-        resultType = Checker_getUnionType(receiver, [Checker_extractDefinitelyFalsyTypes(receiver, t), rightType]);
+        const falsyLeft = Checker_extractDefinitelyFalsyTypes(receiver, t);
+        resultType = Checker_getUnionType(receiver, [falsyLeft, rightType]);
+        leftSource = receiver!.strictNullChecks && falsyLeft === leftType ? leftSource : undefined;
+        if (rightType === receiver!.errorType) rightSource = right;
       }
       if (operator === KindAmpersandAmpersandEqualsToken) {
         Checker_checkAssignmentOperator(receiver, left, operator, right, leftType, rightType);
       }
+      if (resultType === receiver!.errorType) retainErrorOperandSource(receiver!, binary, checkMode, leftSource, rightSource);
       return resultType;
     }
     case KindBarBarToken:
-    case KindBarBarEqualsToken: {
-      let resultType = leftType;
-      if (Checker_hasTypeFacts(receiver, leftType, TypeFactsFalsy)) {
-        resultType = Checker_getUnionTypeEx(receiver, [Checker_GetNonNullableType(receiver, Checker_removeDefinitelyFalsyTypes(receiver, leftType)), rightType], UnionReductionSubtype, undefined, undefined);
-      }
-      if (operator === KindBarBarEqualsToken) {
-        Checker_checkAssignmentOperator(receiver, left, operator, right, leftType, rightType);
-      }
-      return resultType;
-    }
+    case KindBarBarEqualsToken:
     case KindQuestionQuestionToken:
     case KindQuestionQuestionEqualsToken: {
       if (operator === KindQuestionQuestionToken) {
         Checker_checkNullishCoalesceOperands(receiver, left, right);
       }
+      const coalescing = operator === KindQuestionQuestionToken || operator === KindQuestionQuestionEqualsToken;
       let resultType = leftType;
-      if (Checker_hasTypeFacts(receiver, leftType, TypeFactsEQUndefinedOrNull)) {
-        resultType = Checker_getUnionTypeEx(receiver, [Checker_GetNonNullableType(receiver, leftType), rightType], UnionReductionSubtype, undefined, undefined);
+      let leftInput = leftType;
+      let rightSource: GoPtr<Node>;
+      if (Checker_hasTypeFacts(receiver, leftType, coalescing ? TypeFactsEQUndefinedOrNull : TypeFactsFalsy)) {
+        leftInput = Checker_GetNonNullableType(receiver, coalescing ? leftType : Checker_removeDefinitelyFalsyTypes(receiver, leftType));
+        resultType = Checker_getUnionTypeEx(receiver, [leftInput, rightType], UnionReductionSubtype, undefined, undefined);
+        if (rightType === receiver!.errorType) rightSource = right;
       }
-      if (operator === KindQuestionQuestionEqualsToken) {
+      if (operator === KindBarBarEqualsToken || operator === KindQuestionQuestionEqualsToken) {
         Checker_checkAssignmentOperator(receiver, left, operator, right, leftType, rightType);
       }
+      if (resultType === receiver!.errorType)
+        retainErrorOperandSource(receiver!, binary, checkMode, leftInput === receiver!.errorType && leftInput === leftType ? left : undefined, rightSource);
       return resultType;
     }
     case KindEqualsToken:
       Checker_checkAssignmentOperator(receiver, left, operator, right, leftType, rightType);
+      if (rightType === receiver!.errorType) retainErrorOperandSource(receiver!, binary, checkMode, right);
       return rightType;
     case KindCommaToken:
       if (!Tristate_IsTrue(receiver!.compilerOptions!.AllowUnreachableCode!) && Checker_isSideEffectFree(receiver, left) && !Checker_isIndirectCall(receiver, left!.Parent)) {
@@ -3397,6 +3420,7 @@ function checkBinaryLikeExpressionTypeRelation(receiver: GoPtr<Checker>, left: G
           Checker_error(receiver, left, Left_side_of_comma_operator_is_unused_and_has_no_side_effects);
         }
       }
+      if (rightType === receiver!.errorType) retainErrorOperandSource(receiver!, binary, checkMode, right);
       return rightType;
   }
   throw new globalThis.Error("Unhandled case in checkBinaryLikeExpression");

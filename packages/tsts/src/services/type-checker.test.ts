@@ -17,6 +17,7 @@ import {
   KindIdentifier,
   KindMethodDeclaration,
   KindMethodSignature,
+  KindNewExpression,
   KindPropertyAssignment,
   KindPropertySignature,
   KindShorthandPropertyAssignment,
@@ -472,6 +473,95 @@ test("resolved call info retains the final contextual callee observation", () =>
     queries.getResolvedCallInfo(call) === selected,
     "The finalized call must retain one immutable contextual selection.",
   );
+});
+
+for (const checkers of [1, 4]) test(`resolved calls publish only completed signature returns with ${checkers} actual checkers`, () => {
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/recursive-call-results", includeBundledLibraries: false,
+    files: {
+      "/recursive-call-results/core.d.ts": testCoreDeclarations,
+      "/recursive-call-results/use.ts": `
+        export function first() { return second(); }
+        export function second() { return first(); }
+        export function acyclic() { return ready(); }
+        function ready() { return true; }
+      `,
+      "/recursive-call-results/other.ts": "export const other = true;",
+      "/recursive-call-results/last.ts": "export const last = false;",
+    },
+    compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers },
+  });
+  const checked = session.checkSource();
+  assert.equal(session.program?.compilerCheckerPool?.checkers.length, checkers);
+  const source = checked.getSourceFile("/recursive-call-results/use.ts");
+  if (source === undefined) throw new Error("The checked Program owns the actual recursion source.");
+  const { checker } = checked.getSourceFileQueries(source);
+  const baseline = session.getDiagnostics("all");
+  assert.equal(baseline.some(diagnostic => Diagnostic_Code(diagnostic) === 7023), true);
+  const calls = findNodesByKind(source, KindCallExpression);
+  assert.equal(calls.length, 3);
+  for (const [index, call] of calls.entries()) {
+    const result = requireApplicableCallInfo(checker.getResolvedCallInfo(call));
+    assert.equal(checker.getResolvedCallInfo(call) === result, true);
+    assert.equal(result?.selection.application.instantiatedSignature.resolvedReturnType !== undefined, true);
+    assert.equal(checker.typeToString(result?.resultType), index === 2 ? "boolean" : "any");
+  }
+  const repeated = session.getDiagnostics("all");
+  assert.equal(repeated.length, baseline.length);
+  assert.equal(repeated.every((diagnostic, index) => diagnostic === baseline[index]), true);
+});
+
+test("checked base initialization completes with its own void result and exact selected constructor", () => {
+  const { program, index } = createProgram(`
+    class Base<T> { constructor(value: T) {} }
+    class Child extends Base<boolean> { constructor(flag: boolean) { super(flag); } }
+    class Empty {}
+    class Leaf extends Empty { constructor() { super(); } }
+    new Child(true);
+  `);
+  assertCleanSemanticDiagnostics(program, index);
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const [written, implicit] = findNodesByKind(index, KindCallExpression);
+  const [base] = findNodesByKind(index, KindConstructor);
+  const stopped = { kind: "first-work" };
+  for (const [call, argumentCount] of [[written, 1], [implicit, 0]] as const) {
+    const blocked = queries.acquireResolvedCall(call, () => stopped);
+    assert.equal(blocked.kind, "refused");
+    assert.equal(blocked.stop === stopped, true);
+    const earned = queries.acquireResolvedCall(call, () => null);
+    assert.equal(earned.kind, "complete");
+    const selected = requireApplicableCallInfo(earned.value);
+    const signature = selected.selection.application.instantiatedSignature;
+    assert.ok(signature);
+    const selectedReturn = signature.resolvedReturnType;
+    const authored = queries.acquireSourceType({ kind: "expression", node: call }, () => null);
+    assert.equal(authored.kind, "complete");
+    assert.equal(authored.value.type === selected.resultType, true);
+    assert.equal(queries.typeToString(selected.resultType), "void");
+    assert.equal(selected.call === call && selected.selection.callee.expression === Node_Expression(call), true);
+    assert.equal(selected.selection.sourceArguments.length, argumentCount);
+    assert.equal(signature.resolvedReturnType === selectedReturn && selectedReturn !== selected.resultType, true);
+    assert.equal(queries.getResolvedCallInfo(call) === selected, true);
+    assert.equal(selected.selection.application.signatureShape.declaration === base, call === written);
+  }
+  const actualNew = findFirstNodeByKind(index, KindNewExpression);
+  const allocation = requireApplicableCallInfo(queries.getResolvedCallInfo(actualNew));
+  assert.equal(queries.typeToString(allocation.resultType), "Child");
+  assert.equal(allocation.selection.application.instantiatedSignature?.resolvedReturnType !== undefined, true);
+});
+
+test("a rejected base initialization still retains its original applicable-candidate failure", () => {
+  const { program, index } = createProgram(`
+    class Base<T> { constructor(value: T) {} }
+    class Child extends Base<boolean> { constructor() { super("wrong"); } }
+  `);
+  const diagnostics = Program_GetSemanticDiagnostics(program, Background(), index);
+  assert.equal(diagnostics.some(diagnostic => Diagnostic_Code(diagnostic) === 2345), true);
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const call = findFirstNodeByKind(index, KindCallExpression);
+  const acquired = queries.acquireResolvedCall(call, () => null);
+  assert.equal(acquired.kind, "complete");
+  assert.equal(acquired.value.kind, "conditional-candidates");
+  assert.equal(acquired.value.call === call, true);
 });
 
 test("resolved tuple-rest arguments retain their declared rest parameter identity", () => {
