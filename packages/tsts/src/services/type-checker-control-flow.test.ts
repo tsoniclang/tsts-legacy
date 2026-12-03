@@ -381,14 +381,24 @@ test("well-known-symbol queries distinguish exact global symbols from shadows", 
     class Other {
       [localDispose](): void {}
     }
+
+    declare const alias: typeof Symbol;
+    declare function chooseSymbol(): typeof Symbol;
+    class Alias {
+      [alias.dispose](): void {}
+    }
+    class Effectful {
+      [chooseSymbol().dispose](): void {}
+    }
   `, { noLib: false });
   assertCleanSemanticDiagnostics(program, index);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
-  const computedNames = findNodesByKind(index, KindComputedPropertyName).slice(-4);
-  assert.equal(computedNames.length, 4);
+  const computedNames = findNodesByKind(index, KindComputedPropertyName).slice(-6);
+  assert.equal(computedNames.length, 6);
 
   const global = queries.getResolvedWellKnownSymbolInfo(computedNames[0]);
   assert.equal(global?.kind, "dispose");
+  assert.equal(global?.directGlobalReference, true);
   assert.ok(global?.wellKnownDeclaration !== undefined);
   assert.equal(
     queries.getResolvedWellKnownSymbolInfo(computedNames[1])?.kind,
@@ -399,6 +409,12 @@ test("well-known-symbol queries distinguish exact global symbols from shadows", 
     "replace",
   );
   assert.equal(queries.getResolvedWellKnownSymbolInfo(computedNames[3]), undefined);
+  for (const position of [4, 5]) {
+    const sameNominalKey = queries.getResolvedWellKnownSymbolInfo(computedNames[position]);
+    assert.equal(sameNominalKey?.kind, "dispose");
+    assert.ok(sameNominalKey?.wellKnownSymbol === global?.wellKnownSymbol);
+    assert.equal(sameNominalKey?.directGlobalReference, false);
+  }
   assert.ok(queries.getResolvedWellKnownSymbolInfo(computedNames[0]) === global);
 });
 

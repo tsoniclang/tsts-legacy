@@ -4,6 +4,7 @@ import {
   Node_Body,
   Node_Expression,
   Node_Initializer,
+  Node_QuestionDotToken,
 } from "../internal/ast/ast.js";
 import {
   FunctionFlagsAsync,
@@ -19,6 +20,8 @@ import {
   IsBlock,
   IsComputedPropertyName,
   IsForOfStatement,
+  IsIdentifier,
+  IsPropertyAccessExpression,
   IsTypeParameterDeclaration,
   IsVariableDeclaration,
   IsVariableDeclarationList,
@@ -160,6 +163,7 @@ export interface ResolvedSourceWellKnownSymbolInfo {
   readonly kind: ResolvedWellKnownSymbolKind;
   readonly expression: Node;
   readonly sourceSymbol?: Symbol;
+  readonly directGlobalReference: boolean;
   readonly sourceDeclaration?: Node;
   readonly wellKnownSymbol: Symbol;
   readonly wellKnownDeclaration?: Node;
@@ -376,11 +380,16 @@ export function resolveSourceWellKnownSymbolInfo(
     const selected = resolveGlobalWellKnownSymbol(checker, propertyName);
     if (selected !== undefined && selected.type === sourceType) {
       const sourceSymbol = Checker_getResolvedSymbolOrNil(checker, expression);
+      const receiver = sourceSymbol === selected.symbol && IsPropertyAccessExpression(expression)
+        && Node_QuestionDotToken(expression) === undefined ? Node_Expression(expression) : undefined;
+      const directGlobalReference = receiver !== undefined && IsIdentifier(receiver)
+        && Checker_getResolvedSymbolOrNil(checker, receiver) === selected.globalReceiver;
       const sourceDeclaration = primaryDeclaration(sourceSymbol);
       const wellKnownDeclaration = primaryDeclaration(selected.symbol);
       return Object.freeze({
         kind,
         expression,
+        directGlobalReference,
         ...(sourceSymbol === undefined ? {} : { sourceSymbol }),
         ...(sourceDeclaration === undefined ? {} : { sourceDeclaration }),
         wellKnownSymbol: selected.symbol,
@@ -533,7 +542,7 @@ const wellKnownSymbolProperties: readonly (readonly [
 function resolveGlobalWellKnownSymbol(
   checker: Checker,
   propertyName: string,
-): { readonly symbol: Symbol; readonly type: Type } | undefined {
+): { readonly symbol: Symbol; readonly type: Type; readonly globalReceiver: Symbol } | undefined {
   const symbolConstructor = checker.getGlobalESSymbolConstructorSymbolOrNil();
   if (symbolConstructor === undefined) {
     return undefined;
@@ -549,7 +558,7 @@ function resolveGlobalWellKnownSymbol(
   const type = Checker_getTypeOfSymbol(checker, symbol);
   return type === undefined
     ? undefined
-    : { symbol, type };
+    : { symbol, type, globalReceiver: symbolConstructor };
 }
 
 function resolveDisposer(
