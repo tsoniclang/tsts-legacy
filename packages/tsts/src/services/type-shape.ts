@@ -4,7 +4,7 @@ import { readTypeIndexedAccessComponents, selectTypeIndexedAccess } from "./type
 import type { TypeIndexedAccessComponents, TypeIndexedAccessSelection } from "./type-indexed-access.js";
 import { readTypeKeyOfComponents, readTypeSubstitutionComponents, readTypeTemplateLiteralComponents } from "./type-dependent-operands.js";
 import type { TypeKeyOfComponents, TypeSubstitutionComponents, TypeTemplateLiteralComponents } from "./type-dependent-operands.js";
-import { readCompletedTupleFormal, type CompletedTupleFormal } from "./signature-formal-evidence.js";
+import { readCompletedRestTupleUnion, readCompletedTupleFormal, type CompletedRestTupleUnion, type CompletedTupleFormal } from "./signature-formal-evidence.js";
 import { readConditionalApplication, readDeferredTypeAliasApplication, readTypeAliasApplication, resolveTypeAliasApplication,
   type RetainedTypeAliasApplication, type TypeAliasApplicationInfo } from "./type-applications.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
@@ -112,7 +112,7 @@ import {
 } from "../internal/checker/types.js";
 import type { Signature, Type } from "../internal/checker/types.js";
 
-export type { CompletedTupleFormal } from "./signature-formal-evidence.js";
+export type { CompletedRestTupleUnion, CompletedTupleFormal } from "./signature-formal-evidence.js";
 
 export interface TypeIndexInfo {
   readonly keyType: GoPtr<Type>;
@@ -332,6 +332,8 @@ export interface TypeShapeQueries {
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<readonly TypeSignatureParameterInfo[], Stop>;
   readonly acquireCompletedTupleFormal: <Stop extends object>(signature: Signature, ordinal: number, selected: Type,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<CompletedTupleFormal, Stop>;
+  readonly acquireCompletedRestTupleUnion: <Stop extends object>(signature: Signature, ordinal: number, selected: Type,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<CompletedRestTupleUnion, Stop>;
   readonly getSignatureThisParameterInfo: (
     signature: GoPtr<Signature>,
   ) => TypeSignatureThisParameterInfo | undefined;
@@ -365,6 +367,10 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
     if (result.kind !== "complete") return result;
     return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
   };
+  const acquireFormalEvidence = <Value, Stop extends object>(signature: Signature, ordinal: number, selected: Type,
+    admit: NativeCheckerAdmission<Stop>, read: (checker: Checker, signature: Signature, ordinal: number, selected: Type) => Value | undefined):
+    NativeCheckerResult<Value, Stop> => !Number.isSafeInteger(ordinal) || ordinal < 0 || selected.checker?.id !== signature.checkerId
+      ? { kind: "unavailable" } : acquireTypeEvidence(selected, admit, owner => read(owner, signature, ordinal, selected));
   const queries: TypeShapeQueries = {
     acquireNativeArrayType: (type, admit) => acquireTypeEvidence(type, admit, readNativeArrayType),
     typeToString: (type) => withCheckerForType(program, type, defaultOptions, (checker) => Checker_TypeToString(checker, type)) ?? "",
@@ -539,14 +545,10 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
       withCheckerById(program, defaultOptions.sourceFile, signature.checkerId, defaultOptions.context ?? Background(), checker =>
         acquireLeasedChecker(checker, WithCheckerLifetime(defaultOptions.context ?? Background(), CheckerLifetimeAPI), admit,
           () => getTypeSignatureParameterInfos(checker, signature))) ?? { kind: "unavailable" },
-    acquireCompletedTupleFormal: (signature, ordinal, selected, admit) => {
-      if (!Number.isSafeInteger(ordinal) || ordinal < 0 || selected.checker?.id !== signature.checkerId)
-        return { kind: "unavailable" };
-      const result = withOwnedCheckerAcquisition(program, defaultOptions.sourceFile, selected.checker,
-        defaultOptions.context ?? Background(), admit, owner => readCompletedTupleFormal(owner, signature, ordinal, selected));
-      if (result.kind !== "complete") return result;
-      return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
-    },
+    acquireCompletedTupleFormal: (signature, ordinal, selected, admit) =>
+      acquireFormalEvidence(signature, ordinal, selected, admit, readCompletedTupleFormal),
+    acquireCompletedRestTupleUnion: (signature, ordinal, selected, admit) =>
+      acquireFormalEvidence(signature, ordinal, selected, admit, readCompletedRestTupleUnion),
     getSignatureThisParameterInfo: (signature) => withCheckerForSignature(
       program,
       signature,
