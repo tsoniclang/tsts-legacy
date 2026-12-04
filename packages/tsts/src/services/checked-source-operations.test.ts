@@ -62,6 +62,39 @@ test("checked source exposes exact constructor selection through the direct call
   );
 });
 
+test("inherited calls retain the declaring class application separately from the concrete receiver", () => {
+  const source = checkedQueries(`
+    class Base<Slot> { use(argument: Slot): Slot { return argument; } }
+    class Flags extends Base<boolean> {}
+    class Numbers extends Base<number> {}
+    export function run(flags: Flags, numbers: Numbers, flag: boolean, value: number) {
+      flags.use(flag);
+      numbers.use(value);
+    }
+  `);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 2);
+  const applications = calls.map(call => {
+    const result = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(result.kind === "complete");
+    return requireApplicableCallInfo(result.value).selection.application;
+  });
+  const [flags, numbers] = applications;
+  assert.ok(flags?.receiver && flags.class && numbers?.receiver && numbers.class);
+  assert.equal(flags.class.declaration === numbers.class.declaration, true);
+  assert.equal(flags.class.owner === numbers.class.owner, true);
+  assert.equal(flags.class.application === flags.receiver.type || flags.class.application === numbers.class.application, false);
+  assert.equal(source.checker.typeToString(flags.receiver.type), "Flags");
+  assert.equal(source.checker.typeToString(numbers.receiver.type), "Numbers");
+  assert.equal(source.checker.typeToString(flags.class.application), "Base<boolean>");
+  assert.equal(source.checker.typeToString(numbers.class.application), "Base<number>");
+  assert.equal(flags.class.typeArguments.length, 1);
+  assert.equal(numbers.class.typeArguments.length, 1);
+  assert.equal(flags.class.typeArguments[0]?.declaration === numbers.class.typeArguments[0]?.declaration, true);
+  assert.equal(source.checker.typeToString(flags.class.typeArguments[0]?.checkedArgument), "boolean");
+  assert.equal(source.checker.typeToString(numbers.class.typeArguments[0]?.checkedArgument), "number");
+});
+
 test("a bounded call borrows only the actual completed invocation and original cutoff", () => {
   const open = () => {
     const source = checkedQueries("declare function selected(value: boolean): boolean; export const result = selected(true);");

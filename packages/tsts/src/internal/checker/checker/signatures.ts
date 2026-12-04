@@ -1,7 +1,7 @@
 import type { LiteralConstructionOwner } from "./literal-creation.js";
 import { admitNativeChecker, markNativeCheckerProvisional } from "../resource-admission.js";
 import type { ResolvedCallInterfaceApplication, ResolvedInterfaceCallOccurrence } from "../selected-call-contracts.js";
-import { readCallInterfaceApplications } from "./symbols.js";
+import { readCallInterfaceApplications, readSelectedMethodApplication } from "./symbols.js";
 import { IsElementAccessExpression } from "../../ast/generated/predicates.js";
 import { selectedMethodOccurrence, type InterfaceCallApplication } from "./interface-call-application.js";
 import { hasExactProviderConstructorDeclarations } from "../../../extensions/provider-materialization-integration.js";
@@ -3462,8 +3462,19 @@ function buildResolvedCallApplication(
   const typeParameters = originalSignature.typeParameters ?? [];
   const explicitTypeNodes = Node_TypeArguments(node) ?? [];
   const links = LinkStore_Get(receiver.signatureLinks, node) as SignatureLinks | undefined;
-  const sourceReceiver = links?.checkedCallSelectionSeed?.receiver;
-  const classSource = node.Kind === KindNewExpression ? sourceCalleeType : sourceReceiver?.type;
+  const seed = links?.checkedCallSelectionSeed;
+  const sourceReceiver = seed?.receiver;
+  let classSource = node.Kind === KindNewExpression ? sourceCalleeType : sourceReceiver?.type;
+  const method = originalSignature.declaration;
+  const parent = method?.Parent;
+  const immediate = classSource?.symbol;
+  if (node.Kind !== KindNewExpression && classSource !== undefined && immediate !== undefined
+    && (immediate.Flags & SymbolFlagsClass) !== 0 && IsMethodDeclaration(method) && IsClassLike(parent)
+    && GetClassLikeDeclarationOfSymbol(immediate) !== parent) {
+    const selected = seed?.calleeAccess?.selectedSymbol;
+    const applied = selected === undefined ? null : readSelectedMethodApplication(receiver, classSource, selected);
+    classSource = applied?.symbol !== undefined && GetClassLikeDeclarationOfSymbol(applied.symbol) === parent ? applied : undefined;
+  }
   const classSymbol = classSource?.symbol;
   const classDeclaration = classSymbol !== undefined && (classSymbol.Flags & SymbolFlagsClass) !== 0
     ? GetClassLikeDeclarationOfSymbol(classSymbol) : undefined;
@@ -3506,8 +3517,8 @@ function buildResolvedCallApplication(
     callee: Object.freeze({ expression: Node_Expression(node)!, type: sourceCalleeType,
       ...links?.checkedCallSelectionSeed?.calleeProvenance }),
     receiver: sourceReceiver,
-    class: classOwner !== undefined && classDeclaration !== undefined
-      ? Object.freeze({ owner: classOwner, declaration: classDeclaration, typeArguments: Object.freeze(classArguments) }) : undefined,
+    class: classOwner !== undefined && classDeclaration !== undefined && classSource !== undefined
+      ? Object.freeze({ owner: classOwner, declaration: classDeclaration, application: classSource, typeArguments: Object.freeze(classArguments) }) : undefined,
     signatureTypeArguments: Object.freeze(observedArguments.filter(argument => !isClassParameter(argument.typeParameter))),
   });
 }

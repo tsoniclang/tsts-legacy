@@ -81,7 +81,7 @@ import type { ResolvedModule } from "../../module/types.js";
 import { IsExternalModuleNameRelative } from "../../tspath/path.js";
 import type { TypeMapper } from "../mapper.js";
 import type { ExtensionConditionalCapture } from "../../../extensions/conditional-type-evidence.js";
-import { Checker_instantiateTypeWithAliasAndCapture, readIteratorMethodApplication } from "./symbols.js";
+import { Checker_instantiateTypeWithAliasAndCapture, readSelectedMethodApplication } from "./symbols.js";
 import { Checker_getConditionalTypeInstantiationWithCapture } from "./inference.js";
 import { TypeMapper_Map, appendTypeMapping, Checker_combineTypeMappers, newSimpleTypeMapper, prependTypeMapping } from "../mapper.js";
 import { Checker_createNormalizedTupleTypeEx, Checker_createTypeReferenceEx, Checker_addDiagnostic } from "../checker.js";
@@ -1842,7 +1842,7 @@ function checkedIteratorCall(
     && !Checker_isTypeAssignableTo(checker, receiverType, receiverConstraint)) return undefined;
   const memberDeclaration = iteratorMemberDeclaration(checker, symbol);
   if (memberDeclaration === undefined) return undefined;
-  const declaringApplication = readIteratorMethodApplication(checker, receiverType, symbol);
+  const declaringApplication = readSelectedMethodApplication(checker, receiverType, symbol);
   admitNativeChecker(checker, "retained");
   return { receiverType, declaringApplication, symbol, memberDeclaration, declaration, signature, resultType };
 }

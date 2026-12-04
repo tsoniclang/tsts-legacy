@@ -13158,12 +13158,12 @@ interface NamedMethodSelection {
   methodType?: Type;
 }
 
-function interfaceMethodTarget(application: Type): Type | undefined {
+function namedMethodTarget(application: Type): Type | undefined {
   if ((application.flags & TypeFlagsObject) === 0) return undefined;
   const target = (application.objectFlags & ObjectFlagsReference) !== 0
     ? Type_Target(application)
     : (application.objectFlags & ObjectFlagsClassOrInterface) !== 0 ? application : undefined;
-  return target?.symbol !== undefined && (target.symbol.Flags & SymbolFlagsInterface) !== 0 ? target : undefined;
+  return target?.symbol !== undefined && (target.symbol.Flags & (SymbolFlagsClass | SymbolFlagsInterface)) !== 0 ? target : undefined;
 }
 
 function resolvedMethodApplication(receiver: GoPtr<Checker>, application: Type, resolved: StructuredType, name: string,
@@ -13171,16 +13171,16 @@ function resolvedMethodApplication(receiver: GoPtr<Checker>, application: Type, 
   const inherited = resolved.inheritedMethodApplications?.get(name);
   if (inherited !== undefined) return inherited ?? undefined;
   admitNativeChecker(receiver, "work");
-  const target = interfaceMethodTarget(application);
+  const target = namedMethodTarget(application);
   return target !== undefined && Type_AsInterfaceType(target)?.declaredMembers?.get(name) === Checker_getTargetSymbol(receiver, member)
     ? application : undefined;
 }
 
 function selectedMethodApplication(receiver: GoPtr<Checker>, application: Type): InterfaceCallApplication | undefined {
   admitNativeChecker(receiver, "work");
-  const target = interfaceMethodTarget(application);
+  const target = namedMethodTarget(application);
   const owner = target === undefined ? undefined : Type_AsInterfaceType(target);
-  if (target === undefined || owner === undefined) return undefined;
+  if (target?.symbol === undefined || (target.symbol.Flags & SymbolFlagsInterface) === 0 || owner === undefined) return undefined;
   if ((application.objectFlags & ObjectFlagsReference) === 0) {
     admitNativeChecker(receiver, "retained", 3);
     return { application, target, owner, parameters: [], arguments: [] };
@@ -13772,7 +13772,7 @@ function inheritedMethodAnchor(receiver: GoPtr<Checker>, owner: Type, name: stri
     ? resolvedMethodApplication(receiver, owner, structured, name, member) : undefined;
 }
 
-export function readIteratorMethodApplication(checker: Checker, receiver: Type, member: Symbol): Type | null {
+export function readSelectedMethodApplication(checker: Checker, receiver: Type, member: Symbol): Type | null {
   admitNativeChecker(checker, "work");
   return inheritedMethodAnchor(checker, receiver, member.Name, member) ?? null;
 }
