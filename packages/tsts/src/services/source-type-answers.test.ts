@@ -467,6 +467,7 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
     "/indexed/core.d.ts": testCoreDeclarations,
     "/indexed/padding.ts": "export type Padding = 1;",
     "/indexed/more.ts": "export type More = 2;",
+    "/indexed/carriers.ts": "export type First = number; export type Second = number;",
     "/indexed/forward.ts": 'import type { Joined } from "./main.js"; export type Alias = Joined; export type Wrap = ((Alias));',
     "/indexed/main.ts": "export type Large = { left: 9007199254740993; right: 9007199254740992 }['left'];"
       + " export type Side = { left: 9007199254740993; right: 9007199254740992 }['right'];"
@@ -478,7 +479,9 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
       + " export type Three = { first: 0; second: 1; third: 2 }['third' | 'first' | 'second'];"
       + " export type Partial = { left: 1; right?: 2 }['left' | 'right'];"
       + " export type Missing = { left: 1; right: 2 }['left' | 'missing'];"
-      + " export type Open<Keys> = { left: 1; right: 2 }[Keys];",
+      + " export type Open<Keys> = { left: 1; right: 2 }[Keys];"
+      + ' import type { First, Second } from "./carriers.js";'
+      + " export interface Required { first: First; second: Second; firstRead: Required['first']; secondRead: Required['second']; }",
   };
   const session = createCompilerSessionFromFiles({ currentDirectory: "/indexed", files, rootFiles: Object.keys(files),
     includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
@@ -500,11 +503,15 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
   const left = property(annotations[0], 0);
   const right = property(annotations[1], 1);
   assert.equal(large.type === side.type && large.type === joined.type, true, "the native result alone cannot distinguish those sources");
-  assert.equal(left !== undefined && large.typeSource === left, true);
-  assert.equal(right !== undefined && side.typeSource === right, true);
+  for (const [answer, annotation, source] of [[large, annotations[0], left], [side, annotations[1], right]] as const) {
+    assert.ok(source && answer.indexedRead?.kind === "indexed-read");
+    assert.equal(answer.typeSource, undefined);
+    assert.equal(answer.indexedRead.annotation === annotation && answer.indexedRead.properties.length === 1
+      && answer.indexedRead.properties[0] === source && checker.getTypeFromTypeNode(annotation)?.indexedRead === answer.indexedRead, true);
+  }
   assert.equal(otherJoined.type === joined.type, true);
   for (const other of [joined, otherJoined, three, optional, tuple, pattern]) assert.equal(other.typeSource, undefined);
-  for (const other of [large, side, optional, tuple, pattern, partial, missing, open]) assert.equal(other.indexedRead, undefined);
+  for (const other of [optional, tuple, pattern, partial, missing, open]) assert.equal(other.indexedRead, undefined);
   for (const [answer, ordinal, names] of [
     [joined, 2, ["left", "right"]], [otherJoined, 8, ["left", "right"]], [three, 9, ["first", "second", "third"]],
   ] as const) {
@@ -545,7 +552,18 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
     assert.ok(answer);
     assert.equal(answer.indexedRead === joined.indexedRead && answer.causes.length === 0, true);
   }
-  assert.equal(indirect.typeSource === annotations[6] && indirect.type === fraction.type, true);
+  const borrowed = property(annotations[7], 0);
+  assert.ok(borrowed && indirect.indexedRead?.kind === "indexed-read");
+  assert.equal(indirect.indexedRead.properties.length === 1 && indirect.indexedRead.properties[0] === borrowed
+    && checker.getTypeFromTypeNode(borrowed)?.typeSource === annotations[6] && indirect.type === fraction.type, true);
+  const [firstProperty, secondProperty, firstRead, secondRead] =
+    findNodes(file, ast.children, ast.is.IsInterfaceDeclaration).flatMap(owner => findNodes(owner, ast.children, ast.is.IsPropertySignatureDeclaration));
+  const first = checker.getTypeFromTypeNode(Node_Type(firstRead));
+  const second = checker.getTypeFromTypeNode(Node_Type(secondRead));
+  assert.ok(first?.indexedRead?.kind === "indexed-read" && second?.indexedRead?.kind === "indexed-read");
+  assert.equal(first.type === second.type && first.indexedRead !== second.indexedRead, true);
+  for (const [row, original] of [[first.indexedRead, firstProperty], [second.indexedRead, secondProperty]] as const)
+    assert.equal(row.properties.length === 1 && row.properties[0] === Node_Type(original), true);
 });
 
 for (const checkers of [1, 4]) test(`structural inventories carry only their actual required property sources with ${checkers} checkers`, () => {

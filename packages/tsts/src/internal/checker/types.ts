@@ -859,7 +859,7 @@ export interface TypeNodeLinks {
 }
 
 export type IndexedTypeReadSource =
-  | { readonly kind: "indexed-read"; readonly annotation: Node; readonly properties: readonly [Node, Node, ...Node[]] }
+  | { readonly kind: "indexed-read"; readonly annotation: Node; readonly properties: readonly [Node, ...Node[]] }
   | DeclaredIndexReadSource;
 
 /**
