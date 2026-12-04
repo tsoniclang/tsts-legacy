@@ -5626,6 +5626,8 @@ interface ResolvedSourceElementAccessInfoBase {
   readonly sourceDeclaration?: Node;
   readonly selectedSymbol?: Symbol;
   readonly selectedDeclaration?: Node;
+  readonly selectedReadDeclaration?: Node;
+  readonly selectedWriteDeclaration?: Node;
   readonly selectedElementIndex?: number;
   readonly writable: boolean;
   readonly writeFailure?: Diagnostic;
@@ -5669,6 +5671,12 @@ export function Checker_getResolvedSourceElementAccessInfo(
   const accessMode = checkedAccessMode(node);
   const receiverSymbol = Checker_getResolvedSymbolOrNil(receiver, receiverExpression);
   const writable = selectedElementAccessIsWritable(receiver, node, selected);
+  const selectedReadDeclaration = selected.sourceSymbol !== undefined && accessMode !== "write"
+    ? selectedSourceMemberDeclaration(receiver, selected, "read")
+    : undefined;
+  const selectedWriteDeclaration = selected.sourceSymbol !== undefined && (accessMode === "write" || accessMode === "read-write")
+    ? selectedSourceMemberDeclaration(receiver, selected, "write")
+    : undefined;
   let writeFailure: Diagnostic | undefined;
   if (!writable && (accessMode === "write" || accessMode === "read-write") && selected.indexSelections.length === 1) {
     admitNativeChecker(receiver, "work");
@@ -5695,6 +5703,8 @@ export function Checker_getResolvedSourceElementAccessInfo(
     ...(selected.sourceDeclaration === undefined ? {} : { sourceDeclaration: selected.sourceDeclaration }),
     ...(selected.selectedSymbol === undefined ? {} : { selectedSymbol: selected.selectedSymbol }),
     ...(selected.selectedDeclaration === undefined ? {} : { selectedDeclaration: selected.selectedDeclaration }),
+    ...(selectedReadDeclaration === undefined ? {} : { selectedReadDeclaration }),
+    ...(selectedWriteDeclaration === undefined ? {} : { selectedWriteDeclaration }),
     ...(selected.selectedElementIndex === undefined ? {} : { selectedElementIndex: selected.selectedElementIndex }),
     writable,
     ...(writeFailure === undefined ? {} : { writeFailure }),
@@ -7060,10 +7070,10 @@ export function Checker_getResolvedSourcePropertyAccessInfo(
       ? selected.writeType
       : undefined;
   const selectedReadDeclaration = accessMode === "read" || accessMode === "delete" || accessMode === "read-write"
-    ? selectedPropertyAccessDeclaration(selected, "read")
+    ? selectedSourceMemberDeclaration(receiver, selected, "read")
     : undefined;
   const selectedWriteDeclaration = accessMode === "write" || accessMode === "read-write"
-    ? selectedPropertyAccessDeclaration(selected, "write")
+    ? selectedSourceMemberDeclaration(receiver, selected, "write")
     : undefined;
   admitNativeChecker(receiver, "retained", 3);
   return Object.freeze({
@@ -7096,15 +7106,22 @@ export function Checker_getResolvedSourcePropertyAccessInfo(
   });
 }
 
-function selectedPropertyAccessDeclaration(
-  selected: SelectedPropertyAccessCheck,
+function selectedSourceMemberDeclaration(
+  receiver: GoPtr<Checker>,
+  selected: Pick<SelectedPropertyAccessCheck, "selectedSymbol" | "selectedDeclaration">,
   selectionMode: "read" | "write",
 ): GoPtr<Node> {
+  const symbol = selected.selectedSymbol;
+  if (symbol === undefined || (symbol.Flags & SymbolFlagsAccessor) === 0) return selected.selectedDeclaration;
   const accessorKind = selectionMode === "read" ? KindGetAccessor : KindSetAccessor;
-  return selected.selectedSymbol === undefined
-    ? selected.selectedDeclaration
-    : GetDeclarationOfKind(selected.selectedSymbol, accessorKind)
-      ?? selected.selectedDeclaration;
+  admitNativeChecker(receiver, "work");
+  const declarations = symbol.Declarations;
+  if (declarations !== undefined) for (let index = 0; index < declarations.length; index += 1) {
+    admitNativeChecker(receiver, "work");
+    const declaration = declarations[index];
+    if (declaration?.Kind === accessorKind) return declaration;
+  }
+  return selected.selectedDeclaration;
 }
 
 function resolvedSourceAccessTypes(

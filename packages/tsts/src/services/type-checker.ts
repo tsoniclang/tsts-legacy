@@ -221,6 +221,7 @@ export type ResolvedSourcePropertyAccessInfo =
 export type ResolvedSourceElementAccessInfo = CheckerResolvedSourceElementAccessInfo & {
   readonly receiver: CheckerResolvedSourceElementAccessInfo["receiver"] & ResolvedSourceReceiverValueEvidence;
   readonly nativeArray: NativeArrayTypeInfo | null;
+  readonly property: TypePropertyHeader | null;
 };
 export type ResolvedSourceIterationInfo = ExtensionCheckedIterationSelection;
 
@@ -449,8 +450,9 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
         const resolved = withResolvedSourceReceiverValueEvidence(checker, selected);
         if (resolved === undefined) return undefined;
         const nativeArray = nativeArrayIndexOf(checker, selected);
+        const property = selectedSourceProperty(checker, selected);
         admitNativeChecker(checker, "retained", 2);
-        const offered: ResolvedSourceElementAccessInfo = Object.freeze({ ...resolved, nativeArray });
+        const offered: ResolvedSourceElementAccessInfo = Object.freeze({ ...resolved, nativeArray, property });
         elementAccessInfos.set(node, offered);
         return offered;
       }));
@@ -1068,8 +1070,7 @@ function withResolvedPropertyAccessEvidence(
   const { selectedIndex, ...access } = selected;
   const resolved = withResolvedSourceReceiverValueEvidence(checker, access);
   if (resolved === undefined) return undefined;
-  const property = selectedIndex !== undefined || selected.sourceSymbol === undefined || selected.selectedSymbol === undefined
-    ? null : Object.freeze(readTypePropertyHeader(checker, selected.sourceSymbol));
+  const property = selectedIndex === undefined ? selectedSourceProperty(checker, selected) : null;
   admitNativeChecker(checker, "retained", selectedIndex === undefined ? 1 : 3);
   const value: ResolvedSourcePropertyAccessInfo = {
     kind: "member",
@@ -1080,6 +1081,12 @@ function withResolvedPropertyAccessEvidence(
     }),
   };
   return value;
+}
+
+function selectedSourceProperty(checker: Checker,
+  selected: Pick<CheckerResolvedSourcePropertyAccessInfo, "sourceSymbol" | "selectedSymbol">): TypePropertyHeader | null {
+  if (selected.sourceSymbol === undefined || selected.selectedSymbol === undefined) return null;
+  return Object.freeze(readTypePropertyHeader(checker, selected.sourceSymbol));
 }
 
 function nativeArrayIndexOf(checker: Checker, selected: CheckerResolvedSourceElementAccessInfo): NativeArrayTypeInfo | null {

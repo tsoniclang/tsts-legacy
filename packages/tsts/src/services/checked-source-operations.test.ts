@@ -741,6 +741,68 @@ test("bounded element acquisition retains the original checked write and exact i
     () => assert.fail("a foreign element cannot spend the local checker lease")).kind, "unavailable");
 });
 
+test("a computed selection retains the same authored getter and setter roles as a named selection", () => {
+  const open = () => {
+    const source = checkedQueries(`
+      class Cell {
+        get value(): boolean { return false; }
+        set value(argument: boolean) {}
+      }
+      function key(): "value" { return "value"; }
+      export function select(cell: Cell, flag: boolean) {
+        cell[key()]; cell[key()] = flag; cell[key()] ||= flag;
+        cell.value; cell.value = flag; cell.value ||= flag;
+      }
+    `);
+    const elements = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsElementAccessExpression);
+    const properties = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsPropertyAccessExpression);
+    assert.equal(elements.length, 3);
+    assert.equal(properties.length, 3);
+    return { source, elements, properties };
+  };
+  const { source, elements, properties } = open();
+  for (const [position, mode] of (["read", "write", "read-write"] as const).entries()) {
+    const bracket = elements[position];
+    const dot = properties[position];
+    assert.ok(bracket && dot);
+    const computed = source.checker.acquireResolvedElementAccess(bracket, () => null);
+    const named = source.checker.acquireResolvedPropertyAccess(dot, () => null);
+    assert.ok(computed.kind === "complete" && named.kind === "complete" && named.value.kind === "member");
+    assert.equal(computed.value.accessMode, mode);
+    assert.equal(computed.value.argument.expression === source.ast.as.AsElementAccessExpression(bracket)?.ArgumentExpression, true);
+    assert.equal(computed.value.property?.symbol === named.value.property?.symbol, true);
+    assert.equal(computed.value.property?.name, "value");
+    const { selectedReadDeclaration: getter, selectedWriteDeclaration: setter } = computed.value;
+    assert.equal(getter === named.value.selectedReadDeclaration && setter === named.value.selectedWriteDeclaration, true);
+    if (mode === "write") assert.equal(getter, undefined);
+    else assert.equal(getter === undefined ? undefined : source.ast.kindName(getter), "KindGetAccessor");
+    if (mode === "read") assert.equal(setter, undefined);
+    else assert.equal(setter === undefined ? undefined : source.ast.kindName(setter), "KindSetAccessor");
+  }
+  const original = { resource: "computed member acquisition" };
+  const fresh = open();
+  const update = fresh.elements[2];
+  assert.ok(update);
+  const coldTrace: unknown[] = [];
+  assert.equal(fresh.source.checker.acquireResolvedElementAccess(update, (axis, units) => {
+    coldTrace.push([axis, units]);
+    return null;
+  }).kind, "complete");
+  assert.ok(coldTrace.length > 0);
+  for (let cap = 0; cap < coldTrace.length; cap += 1) {
+    const trial = open();
+    const operand = trial.elements[2];
+    assert.ok(operand);
+    let reached = 0;
+    const refused = trial.source.checker.acquireResolvedElementAccess(operand, (axis, units): typeof original | null => {
+      assert.deepEqual([axis, units], coldTrace[reached]);
+      return reached++ === cap ? original : null;
+    });
+    assert.equal(reached, cap + 1);
+    assert.equal(refused.kind === "refused" && refused.stop === original, true);
+  }
+});
+
 test("a mutable array stays mutable without a ReadonlyArray declaration", () => {
   const source = checkedQueries(`
     export function exchange(target: boolean[], word: boolean) {
