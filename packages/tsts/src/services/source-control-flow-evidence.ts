@@ -18,7 +18,6 @@ import {
   NodeFlagsUsing,
 } from "../internal/ast/generated/flags.js";
 import {
-  IsBlock,
   IsClassDeclaration,
   IsComputedPropertyName,
   IsForOfStatement,
@@ -48,7 +47,6 @@ import {
   Checker_getCombinedNodeFlagsCached,
   Checker_getCompletedForOfSource,
   Checker_getCompletedYieldSource,
-  Checker_functionHasImplicitReturn,
 } from "../internal/checker/checker/syntax-checking.js";
 import {
   Checker_checkYieldStarWithExtensionSelection,
@@ -87,23 +85,13 @@ import { getPropertyNameFromType } from "../internal/checker/utilities.js";
 import { TypeFactsNEUndefinedOrNull } from "../internal/checker/checker/state.js";
 import { TypeMapper_Map } from "../internal/checker/mapper.js";
 
-export interface ResolvedSourceCallableCompletionInfo {
-  readonly declaration: Node;
-  readonly canFallThrough: boolean;
-}
-
-export function resolveSourceCallableCompletionInfo(
-  checker: GoPtr<Checker>,
-  declaration: GoPtr<Node>,
-): GoPtr<ResolvedSourceCallableCompletionInfo> {
-  if (checker === undefined || declaration === undefined ||
-    !IsFunctionLikeDeclaration(declaration) || Node_Body(declaration) === undefined) {
-    return undefined;
-  }
-  return Object.freeze({
-    declaration,
-    canFallThrough: IsBlock(Node_Body(declaration)) && Checker_functionHasImplicitReturn(checker, declaration),
-  });
+export function completedSourceCallableEnd(checker: Checker, file: SourceFile, declaration: Node, body: GoPtr<Node>): boolean | undefined {
+  admitNativeChecker(checker, "work", 2);
+  if (LinkStore_TryGet(checker.sourceFileLinks, file)?.typeChecked !== true || !IsFunctionLikeDeclaration(declaration)) return undefined;
+  admitNativeChecker(checker, "work", 2);
+  if (body === undefined || Node_Body(declaration) !== body || body.Parent !== declaration) return undefined;
+  admitNativeChecker(checker, "work");
+  return LinkStore_TryGet(checker.nodeLinks, body)?.completedCallableEnd;
 }
 
 interface GeneratorChannelBinding {

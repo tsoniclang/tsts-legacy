@@ -143,7 +143,7 @@ import { ContextFlagsNone, SignatureKindCall, SignatureKindConstruct, TypeFlagsN
 import { Number_String } from "../internal/jsnum/string.js";
 import {
   resolveSourceAsyncFunctionInfo,
-  resolveSourceCallableCompletionInfo,
+  completedSourceCallableEnd,
   resolveSourceGeneratorInfo,
   resolveSourceResourceManagementInfo,
   resolveSourceWellKnownSymbolInfo,
@@ -155,7 +155,6 @@ export type { ResolvedSourceFlowCondition, ResolvedSourceFlowConditionInfo } fro
 
 export type {
   ResolvedSourceAsyncFunctionInfo,
-  ResolvedSourceCallableCompletionInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceWellKnownSymbolInfo,
@@ -163,7 +162,6 @@ export type {
 } from "./source-control-flow-evidence.js";
 import type {
   ResolvedSourceAsyncFunctionInfo,
-  ResolvedSourceCallableCompletionInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceWellKnownSymbolInfo,
@@ -346,7 +344,8 @@ export interface TypeCheckerQueries {
   readonly getResolvedStorageInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceStorageInfo>;
   readonly acquireResolvedStorage: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceStorageInfo, Stop>;
-  readonly getResolvedCallableCompletionInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceCallableCompletionInfo>;
+  readonly acquireCallableEnd: <Stop extends object>(declaration: GoPtr<Node>, body: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<boolean, Stop>;
   readonly getResolvedFlowConditionInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceFlowConditionInfo>;
   readonly acquireResolvedGenerator: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceGeneratorInfo, Stop>;
@@ -546,7 +545,6 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
     storageInfos.set(node, completed);
     return { kind: "complete", value: completed };
   };
-  const callableCompletionInfos = new WeakMap<Node, ResolvedSourceCallableCompletionInfo>();
   const flowConditionInfos = new WeakMap<Node, ResolvedSourceFlowConditionInfo>();
   const generatorInfos = new WeakMap<Node, ResolvedSourceGeneratorInfo>();
   const yieldInfos = new WeakMap<Node, ResolvedSourceYieldInfo>();
@@ -721,10 +719,8 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
       return result.kind === "complete" ? result.value : undefined;
     },
     acquireResolvedStorage: readStorage,
-    getResolvedCallableCompletionInfo: (node) =>
-      memoizeResolvedNodeQuery(callableCompletionInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) =>
-          resolveSourceCallableCompletionInfo(checker, node))),
+    acquireCallableEnd: (declaration, body, admit) => readOccurrence(declaration, admit, (checker, file, node) =>
+      completedSourceCallableEnd(checker, file, node, body)),
     getResolvedFlowConditionInfo: (node) =>
       memoizeResolvedNodeQuery(flowConditionInfos, node, () =>
         withCheckerForNode(program, node, defaultOptions, (checker) =>

@@ -7,7 +7,7 @@ import { appendSignaturesWithOccurrences, Checker_getSignaturesOfStructuredType 
 import type { LiteralConstructionOwner } from "./literal-creation.js";
 import { activeBackingCandidate, checkedComponent, withBackingConstraint } from "./backing-constraint-evidence.js";
 import type { ExtensionConditionalCapture } from "../../../extensions/conditional-type-evidence.js";
-import { Checker_instantiateTypeWorkerWithCapture } from "./types.js";
+import { Checker_checkCallableEnd, Checker_instantiateTypeWorkerWithCapture } from "./types.js";
 import type { GoMap, GoPtr, GoSeq, GoSlice } from "../../../go/compat.js";
 import { recordProviderStructuredTypeDemand } from "../../../extensions/provider-materialization-integration.js";
 import {
@@ -1519,6 +1519,7 @@ export function Checker_checkAccessorDeclaration(receiver: GoPtr<Checker>, node:
     Checker_checkAllCodePathsInNonVoidFunctionReturnOrThrow(receiver, node, returnType);
   }
   Checker_checkSourceElement(receiver, Node_Body(node));
+  if (node!.Kind !== KindGetAccessor) Checker_checkCallableEnd(receiver, node, false);
   Checker_setNodeLinksForPrivateIdentifierScope(receiver, node);
 }
 

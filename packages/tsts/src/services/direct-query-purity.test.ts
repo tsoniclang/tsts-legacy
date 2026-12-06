@@ -142,7 +142,11 @@ test("direct source queries are canonical and side-effect free across query orde
       assert.equal(selected.kind, "complete");
       return selected.value;
     },
-    () => source.checker.getResolvedCallableCompletionInfo(callable),
+    () => {
+      const selected = source.checker.acquireCallableEnd(callable, source.ast.body(callable), () => null);
+      assert.equal(selected.kind, "complete");
+      return selected.value;
+    },
   ] as const;
 
   const first = queries.map((query) => query());

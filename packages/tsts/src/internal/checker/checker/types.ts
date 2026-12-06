@@ -640,13 +640,8 @@ export function Checker_checkAllCodePathsInNonVoidFunctionReturnOrThrow(receiver
   if (returnType !== undefined) {
     t = Checker_unwrapReturnType(receiver, returnType, functionFlags);
   }
-  if (t !== undefined && (Checker_maybeTypeOfKind(receiver, t, TypeFlagsVoid) || (t!.flags & (TypeFlagsAny | TypeFlagsUndefined)) !== 0)) {
-    return;
-  }
-  const body = Node_Body(fn);
-  if (IsMethodSignatureDeclaration(fn) || NodeIsMissing(body) || !IsBlock(body) || !Checker_functionHasImplicitReturn(receiver, fn)) {
-    return;
-  }
+  const requiresReturn = t === undefined || !(Checker_maybeTypeOfKind(receiver, t, TypeFlagsVoid) || (t.flags & (TypeFlagsAny | TypeFlagsUndefined)) !== 0);
+  if (IsMethodSignatureDeclaration(fn) || !Checker_checkCallableEnd(receiver, fn, requiresReturn) || !requiresReturn) return;
   const hasExplicitReturn = ((fn!.Flags & NodeFlagsHasExplicitReturn) !== 0) as bool;
   let errorNode = Node_Type(fn);
   if (errorNode === undefined) {
@@ -676,6 +671,22 @@ export function Checker_checkAllCodePathsInNonVoidFunctionReturnOrThrow(receiver
     }
     Checker_error(receiver, errorNode, diagnosticsMessages.Not_all_code_paths_return_a_value);
   }
+}
+
+export function Checker_checkCallableEnd(checker: GoPtr<Checker>, declaration: GoPtr<Node>, requiresReturn: boolean): boolean {
+  if (checker === undefined || declaration === undefined) return false;
+  const retain = checker.saveDeferredDiagnostics && checker.flowLoopStack.length === 0;
+  if (!requiresReturn && !retain) return false;
+  const body = Node_Body(declaration);
+  if (body === undefined || NodeIsMissing(body)) return false;
+  const fallsThrough = IsBlock(body) && Checker_functionHasImplicitReturn(checker, declaration);
+  if (retain) {
+    admitNativeChecker(checker, "work");
+    const prior = LinkStore_TryGet(checker.nodeLinks, body);
+    if (prior === undefined) admitNativeChecker(checker, "retained", 2);
+    (prior ?? LinkStore_Get(checker.nodeLinks, body)!).completedCallableEnd = fallsThrough;
+  }
+  return fallsThrough;
 }
 
 /**

@@ -39,7 +39,7 @@ function check() {
         ...cases.map(([name, body]) => `function ${name}(flag: boolean) { ${body} }`),
         "const expression = () => 1;",
         "const block = function(flag: boolean) { if (flag) return 1; };",
-        "class Box { method(flag: boolean) { if (flag) return 1; } get value() { return 1; } }",
+        "class Box { constructor() {} method(flag: boolean) { if (flag) return 1; } get value() { return 1; } set value(v: number) {} }",
         "interface Callable { (flag: boolean): number; method(): number; }",
       ].join("\n"),
       "/src/other.ts": "export function other(flag: boolean) { if (flag) return 1; }",
@@ -55,16 +55,16 @@ const file = checked.getSourceFile("/src/index.ts");
 assert.ok(file);
 const queries = checked.getSourceFileQueries(file).checker;
 
+function endOf(node: Node | undefined) {
+  return queries.acquireCallableEnd(node, node === undefined ? undefined : checked.ast.body(node), () => null);
+}
+
 for (const [name, , expected] of cases) {
   test(`callable completion retains checked ${name} flow`, () => {
     const declaration = checked.ast.statements(file).find(node => checked.ast.text(checked.ast.name(node)) === name);
     assert.ok(declaration);
-    const result = queries.getResolvedCallableCompletionInfo(declaration);
-    assert.ok(result);
-    assert.equal(result.declaration, declaration);
-    assert.equal(result.canFallThrough, expected);
-    assert.ok(Object.isFrozen(result));
-    assert.equal(queries.getResolvedCallableCompletionInfo(declaration), result);
+    assert.deepEqual(endOf(declaration), { kind: "complete", value: expected });
+    assert.deepEqual(endOf(declaration), { kind: "complete", value: expected });
   });
 }
 
@@ -73,37 +73,57 @@ test("callable completion distinguishes authored bodies from bodyless and noncal
   const observed = new Map<string, boolean>();
   while (pending.length > 0) {
     const node = pending.pop()!;
-    const result = queries.getResolvedCallableCompletionInfo(node);
-    if (result !== undefined) {
+    const result = endOf(node);
+    if (result.kind === "complete") {
       assert.ok(checked.ast.body(node));
-      if (checked.ast.is.IsArrowFunction(node)) observed.set("expression", result.canFallThrough);
-      if (checked.ast.is.IsFunctionExpression(node)) observed.set("block", result.canFallThrough);
-      if (checked.ast.is.IsMethodDeclaration(node) && checked.ast.text(checked.ast.name(node)) === "method") observed.set("method", result.canFallThrough);
-      if (checked.ast.is.IsGetAccessorDeclaration(node)) observed.set("getter", result.canFallThrough);
+      if (checked.ast.is.IsArrowFunction(node)) observed.set("expression", result.value);
+      if (checked.ast.is.IsFunctionExpression(node)) observed.set("block", result.value);
+      if (checked.ast.is.IsMethodDeclaration(node) && checked.ast.text(checked.ast.name(node)) === "method") observed.set("method", result.value);
+      if (checked.ast.is.IsGetAccessorDeclaration(node)) observed.set("getter", result.value);
+      if (checked.ast.is.IsSetAccessorDeclaration(node)) observed.set("setter", result.value);
+      if (checked.ast.is.IsConstructorDeclaration(node)) observed.set("constructor", result.value);
     } else if (checked.ast.body(node) === undefined) {
-      assert.equal(result, undefined);
+      assert.equal(result.kind, "unavailable");
     }
     checked.ast.forEachChild(node, child => { if (child !== undefined) pending.push(child); });
   }
-  assert.deepEqual(Object.fromEntries(observed), { getter: false, method: true, block: true, expression: false });
+  assert.deepEqual(Object.fromEntries(observed), { getter: false, setter: true, constructor: true, method: true, block: true, expression: false });
   const ambient = checked.ast.statements(file)[0];
-  assert.equal(queries.getResolvedCallableCompletionInfo(ambient), undefined);
-  assert.equal(queries.getResolvedCallableCompletionInfo(file), undefined);
-  assert.equal(queries.getResolvedCallableCompletionInfo(undefined), undefined);
+  assert.equal(endOf(ambient).kind, "unavailable");
+  assert.equal(endOf(file).kind, "unavailable");
+  assert.equal(endOf(undefined).kind, "unavailable");
 });
 
 test("callable completion belongs to the checked source program and owning file", () => {
   const other = checked.getSourceFile("/src/other.ts");
   assert.ok(other);
   const declaration = checked.ast.statements(other)[0];
-  const result = checked.getSourceFileQueries(other).checker.getResolvedCallableCompletionInfo(declaration);
-  assert.equal(result?.canFallThrough, true);
+  const body = checked.ast.body(declaration);
+  const owner = checked.getSourceFileQueries(other).checker;
+  assert.deepEqual(owner.acquireCallableEnd(declaration, body, () => null), { kind: "complete", value: true });
   const second = check();
   const secondFile = second.getSourceFile("/src/other.ts");
   assert.ok(secondFile);
   const secondDeclaration = second.ast.statements(secondFile)[0];
-  const secondResult = second.getSourceFileQueries(secondFile).checker.getResolvedCallableCompletionInfo(secondDeclaration);
-  assert.equal(secondResult?.canFallThrough, true);
-  assert.notEqual(secondResult, result);
-  assert.notEqual(secondResult?.declaration, result?.declaration);
+  const secondBody = second.ast.body(secondDeclaration);
+  const secondOwner = second.getSourceFileQueries(secondFile).checker;
+  assert.deepEqual(secondOwner.acquireCallableEnd(secondDeclaration, secondBody, () => null), { kind: "complete", value: true });
+  assert.equal(secondOwner.acquireCallableEnd(declaration, body, () => null).kind, "unavailable");
+  assert.equal(owner.acquireCallableEnd(declaration, secondBody, () => null).kind, "unavailable");
+  const stop = {};
+  let total = 0;
+  assert.equal(owner.acquireCallableEnd(declaration, body, (axis, units) => {
+    assert.equal(axis, "work");
+    total += units;
+    return null;
+  }).kind, "complete");
+  assert.ok(total > 0);
+  for (let limit = 0; limit < total; limit++) {
+    let remaining = limit;
+    const result = owner.acquireCallableEnd(declaration, body, (_axis, units) => {
+      remaining -= units;
+      return remaining < 0 ? stop : null;
+    });
+    assert.equal(result.kind === "refused" && result.stop === stop, true);
+  }
 });
