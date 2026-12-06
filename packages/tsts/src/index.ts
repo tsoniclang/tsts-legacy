@@ -138,6 +138,7 @@ export type {
   ResolvedAliasStep,
   ResolvedAliasTarget,
   ResolvedSourceCallInfo,
+  ResolvedSourceAsyncFunctionInfo,
   ResolvedSourceCallableCompletionInfo,
   ResolvedSourceElementAccessInfo,
   ResolvedSourceFlowCondition,

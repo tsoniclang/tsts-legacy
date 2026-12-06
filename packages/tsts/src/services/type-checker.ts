@@ -142,6 +142,7 @@ import type {
 import { ContextFlagsNone, SignatureKindCall, SignatureKindConstruct, TypeFlagsNumberLiteral, TypeFlagsStringLiteral, TypeFlagsUniqueESSymbol } from "../internal/checker/types.js";
 import { Number_String } from "../internal/jsnum/string.js";
 import {
+  resolveSourceAsyncFunctionInfo,
   resolveSourceCallableCompletionInfo,
   resolveSourceGeneratorInfo,
   resolveSourceResourceManagementInfo,
@@ -153,6 +154,7 @@ import type { ResolvedSourceFlowConditionInfo } from "./source-flow-conditions.j
 export type { ResolvedSourceFlowCondition, ResolvedSourceFlowConditionInfo } from "./source-flow-conditions.js";
 
 export type {
+  ResolvedSourceAsyncFunctionInfo,
   ResolvedSourceCallableCompletionInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
@@ -160,6 +162,7 @@ export type {
   ResolvedSourceYieldInfo,
 } from "./source-control-flow-evidence.js";
 import type {
+  ResolvedSourceAsyncFunctionInfo,
   ResolvedSourceCallableCompletionInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
@@ -347,6 +350,8 @@ export interface TypeCheckerQueries {
   readonly getResolvedFlowConditionInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceFlowConditionInfo>;
   readonly acquireResolvedGenerator: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceGeneratorInfo, Stop>;
+  readonly acquireResolvedAsyncFunction: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceAsyncFunctionInfo, Stop>;
   readonly acquireResolvedYield: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceYieldInfo, Stop>;
   readonly getResolvedWellKnownSymbolInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceWellKnownSymbolInfo>;
@@ -725,6 +730,7 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
         withCheckerForNode(program, node, defaultOptions, (checker) =>
           resolveSourceFlowConditionInfo(checker, node))),
     acquireResolvedGenerator: (node, admit) => readOccurrence(node, admit, readGenerator),
+    acquireResolvedAsyncFunction: (node, admit) => readOccurrence(node, admit, resolveSourceAsyncFunctionInfo),
     acquireResolvedYield: (node, admit) => readOccurrence(node, admit, (checker, sourceFile, occurrence, kind) => {
       if (kind !== KindYieldExpression) return undefined;
       admitNativeChecker(checker, "work");

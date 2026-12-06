@@ -57,6 +57,7 @@ import {
   getKnownIteratorMethodTypeParameterBindings,
 } from "../internal/checker/checker/types.js";
 import {
+  Checker_getCompletedAwaitedTypeNoAlias,
   Checker_getPropertyOfType,
   Checker_getResolvedSymbolOrNil,
   Checker_getTypeOfSymbol,
@@ -77,6 +78,7 @@ import {
   TypeFlagsUndefined,
   TypeFlagsUnion,
   TypeFlagsTypeParameter,
+  Type_AsInterfaceType,
   Type_Target,
   Type_Types,
 } from "../internal/checker/types.js";
@@ -109,6 +111,45 @@ interface GeneratorChannelBinding {
   readonly resultParameter: GoPtr<Node>;
   readonly parameterType: Type;
   readonly argumentType: Type;
+}
+
+export interface ResolvedSourceAsyncFunctionInfo {
+  readonly declaration: Node;
+  readonly signature: Signature;
+  readonly handle: Type;
+  readonly parameter: Type;
+  readonly argument: Type;
+  readonly completion: Type;
+}
+
+export function resolveSourceAsyncFunctionInfo(checker: Checker, sourceFile: SourceFile, declaration: Node):
+  GoPtr<ResolvedSourceAsyncFunctionInfo> {
+  admitNativeChecker(checker, "work");
+  if (LinkStore_TryGet(checker.sourceFileLinks, sourceFile)?.typeChecked !== true || !IsFunctionLikeDeclaration(declaration)) return undefined;
+  admitNativeChecker(checker, "work");
+  const signature = LinkStore_TryGet(checker.signatureLinks, declaration)?.resolvedSignature;
+  if (signature === undefined || signature.declaration !== declaration) return undefined;
+  admitNativeChecker(checker, "work", 2);
+  if ((GetFunctionFlags(declaration) & (FunctionFlagsAsync | FunctionFlagsGenerator)) !== FunctionFlagsAsync ||
+    Node_Body(declaration) === undefined) return undefined;
+  admitNativeChecker(checker, "work");
+  const handle = signature.resolvedReturnType;
+  if (handle === undefined) return undefined;
+  const target = callableResultTarget(checker, handle);
+  if (target === undefined) return undefined;
+  admitNativeChecker(checker, "work", 2);
+  if (target !== checker.getGlobalPromiseType()) return undefined;
+  const definition = Type_AsInterfaceType(target);
+  if (definition === undefined || definition.outerTypeParameterCount !== 0 || definition.allTypeParameters.length !== 2) return undefined;
+  admitNativeChecker(checker, "work");
+  const parameter = definition.allTypeParameters[0];
+  if (parameter === undefined) return undefined;
+  const argument = completedTypeArgument(checker, handle, parameter);
+  if (argument === undefined) return undefined;
+  const completion = Checker_getCompletedAwaitedTypeNoAlias(checker, argument);
+  if (completion === undefined || completion === checker.errorType) return undefined;
+  admitNativeChecker(checker, "retained");
+  return Object.freeze({ declaration, signature, handle, parameter, argument, completion });
 }
 
 export interface ResolvedSourceGeneratorInfo {
@@ -250,7 +291,7 @@ export function resolveSourceGeneratorInfo(
     return undefined;
   }
   const resolver = asynchronous ? checker.asyncIterationTypesResolver : checker.syncIterationTypesResolver;
-  const target = generatorResultTarget(checker, sourceReturnType);
+  const target = callableResultTarget(checker, sourceReturnType);
   const returned = generatorMethod(checker, sourceReturnType, resolver, "return");
   const originalReturn = returned === undefined ? undefined : generatorMethod(checker, target, resolver, "return");
   const returnTypeBinding = generatorChannelBinding(checker, sourceReturnType, returned, originalReturn, "returnParameter", returnType, resolver);
@@ -305,7 +346,7 @@ function generatorMethod(checker: Checker, receiver: GoPtr<Type>, resolver: GoPt
     Checker_getSignaturesOfType(checker, methodType, SignatureKindCall));
 }
 
-function generatorResultTarget(checker: Checker, receiver: Type): GoPtr<Type> {
+function callableResultTarget(checker: Checker, receiver: Type): GoPtr<Type> {
   admitNativeChecker(checker, "work");
   if ((receiver.flags & TypeFlagsObject) === 0 || (receiver.objectFlags & ObjectFlagsReference) === 0) return undefined;
   const target = Type_Target(receiver);

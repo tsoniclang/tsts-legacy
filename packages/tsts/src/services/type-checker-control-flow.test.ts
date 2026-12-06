@@ -309,6 +309,61 @@ test("generator queries retain exact sync protocol and yield evidence", () => {
   }
 });
 
+test("async callable completion borrows the checked handle and its underlying value without inspecting an await site", () => {
+  const { program, index } = createProgram(`
+    type Handle<Value> = Promise<Value>;
+    export async function first(value:boolean):Handle<boolean> { return value; }
+    export async function nested(value:string):Promise<Promise<string>> { return value; }
+    export function ordinary(value:Promise<boolean>):Promise<boolean> { return value; }
+    export async function* stream() { yield true; }
+    export async function inferred(value:boolean) { return value; }
+    export async function dynamic(value:any):Promise<any> { return value; }
+    export async function generic<T>(value:Awaited<T>):Promise<Awaited<T>> { return value; }
+  `, { noLib: false });
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const [first, nested, ordinary, stream, inferred, dynamic, generic] = findNodesByKind(index, KindFunctionDeclaration);
+  assert.ok(first && nested && ordinary && stream && inferred && dynamic && generic);
+  assert.equal(queries.acquireResolvedAsyncFunction(first, () => null).kind, "unavailable");
+  assertCleanSemanticDiagnostics(program, index);
+  const direct = completed(queries.acquireResolvedAsyncFunction(first, () => null));
+  const layered = completed(queries.acquireResolvedAsyncFunction(nested, () => null));
+  const solved = completed(queries.acquireResolvedAsyncFunction(inferred, () => null));
+  for (const [node, receipt] of [[first, direct], [nested, layered], [inferred, solved]] as const) {
+    assert.equal(receipt.declaration === node && receipt.signature === queries.getSignatureFromDeclaration(node), true);
+    assert.equal(receipt.handle === queries.getInvocationReturnTypeOfSignature(receipt.signature), true);
+    assert.equal(receipt.completion === queries.getAwaitedType(receipt.handle), true);
+    assert.equal(receipt.completion !== receipt.handle, true);
+  }
+  assert.equal(direct.completion === direct.argument && (direct.completion.flags & TypeFlagsBoolean) !== 0, true);
+  assert.equal(layered.completion !== layered.argument && (layered.completion.flags & TypeFlagsString) !== 0, true);
+  assert.equal(direct.parameter === layered.parameter, true);
+  assert.equal(solved.completion === direct.completion && solved.signature !== direct.signature, true);
+  assert.ok(queries.getSymbolDeclarations(queries.getTypeSymbol(direct.parameter)).length > 1);
+  for (const identity of [dynamic, generic]) {
+    const original = completed(queries.acquireResolvedAsyncFunction(identity, () => null));
+    assert.equal(original.completion === original.argument && original.handle !== original.completion, true);
+  }
+  for (const notOriginal of [ordinary, stream, { ...first }])
+    assert.equal(queries.acquireResolvedAsyncFunction(notOriginal, () => null).kind, "unavailable");
+  const stop = { reason: "first limit" };
+  const refused = queries.acquireResolvedAsyncFunction({ ...first, get Kind(): never { throw new Error("unadmitted node"); } }, () => stop);
+  assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+  const needed = { work: 0, retained: 0 };
+  completed(queries.acquireResolvedAsyncFunction(first, (axis, units) => { needed[axis] += units; return null; }));
+  for (const axis of ["work", "retained"] as const) {
+    assert.ok(needed[axis] > 0);
+    for (let cap = 0; cap < needed[axis]; cap++) {
+      let used = 0;
+      const cut: NativeCheckerResult<typeof direct, typeof stop> = queries.acquireResolvedAsyncFunction(first, (dimension, units) => {
+        if (dimension !== axis) return null;
+        used += units;
+        return used > cap ? stop : null;
+      });
+      assert.equal(cut.kind === "refused" && cut.stop === stop, true, axis + ":" + cap);
+    }
+  }
+});
+
 test("generator and yield acquisitions borrow only completed original occurrences and keep their first stop", () => {
   const { program, index } = createProgram(`
     function* inferred() { yield; return true; }

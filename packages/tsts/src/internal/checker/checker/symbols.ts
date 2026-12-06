@@ -20479,13 +20479,8 @@ export function Checker_getAwaitedTypeNoAlias(receiver: GoPtr<Checker>, t: GoPtr
  * }
  */
 export function Checker_getAwaitedTypeNoAliasEx(receiver: GoPtr<Checker>, t: GoPtr<Type>, errorNode: GoPtr<Node>, diagnosticMessage: GoPtr<Message>, ...args: Array<unknown>): GoPtr<Type> {
-  if (IsTypeAny(t)) {
-    return t;
-  }
-  if (Checker_isAwaitedTypeInstantiation(receiver, t)) {
-    return t;
-  }
-  const key: CachedTypeKey = { kind: CachedTypeKindAwaitedType, typeId: t!.id };
+  const key = awaitedTypeCacheKey(receiver, t);
+  if (key === undefined) return t;
   const cachedAwaitedType = receiver!.cachedTypes.get(key);
   if (cachedAwaitedType !== undefined) {
     return cachedAwaitedType;
@@ -20544,6 +20539,19 @@ export function Checker_getAwaitedTypeNoAliasEx(receiver: GoPtr<Checker>, t: GoP
   }
   receiver!.cachedTypes.set(key, t);
   return t;
+}
+
+function awaitedTypeCacheKey(checker: GoPtr<Checker>, type: GoPtr<Type>): GoPtr<CachedTypeKey> {
+  return IsTypeAny(type) || Checker_isAwaitedTypeInstantiation(checker, type) ? undefined
+    : { kind: CachedTypeKindAwaitedType, typeId: type!.id };
+}
+
+export function Checker_getCompletedAwaitedTypeNoAlias(checker: Checker, type: Type): GoPtr<Type> {
+  admitNativeChecker(checker, "work");
+  const key = awaitedTypeCacheKey(checker, type);
+  if (key === undefined) return type;
+  admitNativeChecker(checker, "work");
+  return checker.cachedTypes.get(key);
 }
 
 /**
