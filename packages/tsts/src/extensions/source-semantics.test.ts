@@ -204,6 +204,27 @@ test("source-semantics records exact marker identity on unused named imports", (
   );
 });
 
+test("configured primitive and marker imports retain the qualified specifier's actual import kind", () => {
+  const { extended, program, index } = createProgram(`
+    import { type int as inline, long as ordinary, type ptr } from "@example/native/types.js";
+    import { type loadPointer as typeOfLoad, loadPointer as callable } from "@example/native/lang.js";
+    import type { int as whole } from "@example/native/types.js";
+    export type Slots = [inline, ordinary, whole, typeof typeOfLoad, typeof callable];
+  `);
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  const imports: readonly (readonly [string, string])[] = [["inline", "type"], ["ordinary", "value"], ["ptr", "type"],
+    ["typeOfLoad", "type"], ["callable", "value"], ["whole", "type"]];
+  for (const [local, kind] of imports) {
+    const node = getNamedImportSpecifier(index, local);
+    const symbol = Node_Symbol(node);
+    assert.ok(symbol !== undefined);
+    const identity = extended.extensionHost.facts.get(node, canonicalIdentityFactKey);
+    assert.equal(identity?.importKind, kind);
+    assert.deepEqual(extended.extensionHost.facts.get(symbol, canonicalIdentityFactKey), identity);
+  }
+});
+
 test("source-semantics records exact authored marker references without spelling inference", () => {
   const { extended, program, index } = createProgram(`
     import { loadPointer as load } from "@example/native/lang.js";

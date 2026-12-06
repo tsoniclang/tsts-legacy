@@ -18,7 +18,7 @@ import {
   Node_TypeArguments,
 } from "../internal/ast/ast.js";
 import { Node_ForEachChild, Node_Name } from "../internal/ast/spine.js";
-import { AsExportDeclaration, AsExportSpecifier, AsImportClause, AsImportTypeNode, AsLiteralTypeNode, AsNamespaceImport, AsPropertyAccessExpression, AsQualifiedName, AsTypeQueryNode, AsTypeReferenceNode } from "../internal/ast/generated/casts.js";
+import { AsExportDeclaration, AsImportClause, AsImportTypeNode, AsLiteralTypeNode, AsNamespaceImport, AsPropertyAccessExpression, AsQualifiedName, AsTypeQueryNode, AsTypeReferenceNode } from "../internal/ast/generated/casts.js";
 import {
   KindCallExpression,
   KindExportDeclaration,
@@ -46,6 +46,7 @@ import {
   GetSymbolId,
   IsDeclarationName,
   IsRightSideOfQualifiedNameOrPropertyAccess,
+  IsTypeOnlyImportOrExportDeclaration,
 } from "../internal/ast/utilities.js";
 import {
   argumentPassingFactKey,
@@ -360,7 +361,7 @@ function recordSourceSemanticsDeclarationAliases(
       const identity = createExportIdentity(
         moduleIdentity,
         primitive.exportName,
-        "type",
+        specifierImportKind(node),
         getSymbolFactId(localSymbol),
       );
       const evidence = createPrimitiveEvidence(
@@ -450,17 +451,17 @@ function recordSourceSemanticsImportClause(
     const exportName = Node_Text(Node_PropertyName(importSpecifier) ?? localName);
     const primitiveFact = moduleIdentity.primitivesByExportName.get(exportName);
     if (primitiveFact !== undefined) {
-      recordSourcePrimitiveImport(facts, checker, importSpecifier, moduleIdentity, exportName, primitiveFact, typedImport);
+      recordSourcePrimitiveImport(facts, checker, importSpecifier, moduleIdentity, exportName, primitiveFact);
       continue;
     }
     const callMarker = moduleIdentity.callMarkersByExportName.get(exportName);
     if (callMarker !== undefined) {
-      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, typedImport ? "type" : "value", callMarker);
+      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, callMarker);
       continue;
     }
     const typeMarker = moduleIdentity.typeMarkersByExportName.get(exportName);
     if (typeMarker !== undefined) {
-      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, typedImport ? "type" : "value", typeMarker);
+      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, typeMarker);
     }
   }
 }
@@ -475,7 +476,6 @@ function recordSourceSemanticsExportClause(
   if (exportClause === undefined || exportClause.Kind !== KindNamedExports) {
     return;
   }
-  const declarationIsTypeOnly = AsExportDeclaration(exportDeclaration)!.IsTypeOnly;
   for (const exportSpecifier of Node_Elements(exportClause) ?? []) {
     if (exportSpecifier === undefined) {
       continue;
@@ -487,11 +487,9 @@ function recordSourceSemanticsExportClause(
     const sourceName = Node_Text(Node_PropertyName(exportSpecifier) ?? exportedName);
     const primitiveFact = moduleIdentity.primitivesByExportName.get(sourceName);
     if (primitiveFact !== undefined) {
-      const specifierIsTypeOnly = AsExportSpecifier(exportSpecifier)!.IsTypeOnly;
-      recordSourcePrimitiveImport(facts, checker, exportSpecifier, moduleIdentity, sourceName, primitiveFact, declarationIsTypeOnly || specifierIsTypeOnly);
+      recordSourcePrimitiveImport(facts, checker, exportSpecifier, moduleIdentity, sourceName, primitiveFact);
       continue;
     }
-    const specifierIsTypeOnly = AsExportSpecifier(exportSpecifier)!.IsTypeOnly;
     const callMarker = moduleIdentity.callMarkersByExportName.get(sourceName);
     if (callMarker !== undefined) {
       recordSourceSemanticsMarkerImport(
@@ -500,7 +498,6 @@ function recordSourceSemanticsExportClause(
         exportSpecifier,
         moduleIdentity,
         sourceName,
-        declarationIsTypeOnly || specifierIsTypeOnly ? "type" : "value",
         callMarker,
       );
       continue;
@@ -513,7 +510,6 @@ function recordSourceSemanticsExportClause(
         exportSpecifier,
         moduleIdentity,
         sourceName,
-        declarationIsTypeOnly || specifierIsTypeOnly ? "type" : "value",
         typeMarker,
       );
     }
@@ -1637,6 +1633,10 @@ function unversionedProviderSemanticsModule(modules: readonly SourceSemanticsMod
   return uniqueSemanticsModule(modules, candidate => candidate.moduleSpecifier === specifier && candidate.packageVersion === undefined);
 }
 
+function specifierImportKind(specifier: Node): "type" | "value" {
+  return IsTypeOnlyImportOrExportDeclaration(specifier) ? "type" : "value";
+}
+
 function recordSourcePrimitiveImport(
   facts: SourceSemanticsFactAccess,
   checker: TypeCheckerQueries,
@@ -1644,13 +1644,12 @@ function recordSourcePrimitiveImport(
   moduleIdentity: SourceSemanticsModuleIdentity,
   exportName: string,
   primitiveFact: SourcePrimitiveDeclaration,
-  typedImport: boolean,
 ): void {
   const localSymbol = Node_Symbol(importSpecifier);
   if (localSymbol === undefined) {
     return;
   }
-  const identity = createExportIdentity(moduleIdentity, exportName, typedImport ? "type" : "value", getSymbolFactId(localSymbol));
+  const identity = createExportIdentity(moduleIdentity, exportName, specifierImportKind(importSpecifier), getSymbolFactId(localSymbol));
   const selectedSymbol = checker.getAliasedSymbol(localSymbol);
   if (selectedSymbol === undefined) return;
   const selection = createSourcePrimitiveSelection(moduleIdentity, exportName);
@@ -1688,7 +1687,6 @@ function recordSourceSemanticsMarkerImport(
   importSpecifier: Node,
   moduleIdentity: SourceSemanticsModuleIdentity,
   exportName: string,
-  importKind: ExtensionImportKind,
   marker: SourceCallMarkerDeclaration | SourceTypeMarkerDeclaration,
 ): void {
   const localSymbol = Node_Symbol(importSpecifier);
@@ -1700,7 +1698,7 @@ function recordSourceSemanticsMarkerImport(
     importSpecifier,
     moduleIdentity,
     exportName,
-    importKind,
+    specifierImportKind(importSpecifier),
   );
   const fact: SourceMarkerFact = marker.kind === "call-marker"
     ? { kind: marker.kind, marker: marker.marker }
