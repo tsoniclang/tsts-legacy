@@ -1,5 +1,6 @@
 import type { bool } from "../go/scalars.js";
 import type { GoPtr } from "../go/compat.js";
+import type { SourceFile } from "../internal/ast/ast.js";
 import {
   Node_Body,
   Node_Expression,
@@ -18,43 +19,39 @@ import {
 } from "../internal/ast/generated/flags.js";
 import {
   IsBlock,
+  IsClassDeclaration,
   IsComputedPropertyName,
   IsForOfStatement,
   IsIdentifier,
+  IsInterfaceDeclaration,
   IsPropertyAccessExpression,
   IsTypeParameterDeclaration,
   IsVariableDeclaration,
   IsVariableDeclarationList,
-  IsYieldExpression,
 } from "../internal/ast/generated/predicates.js";
-import { AsYieldExpression } from "../internal/ast/generated/casts.js";
 import type { Node } from "../internal/ast/spine.js";
 import type { Symbol } from "../internal/ast/symbol.js";
 import {
-  GetContainingFunction,
   GetSourceFileOfNode,
   IsFunctionLikeDeclaration,
 } from "../internal/ast/utilities.js";
-import {
-  Checker_GetReturnTypeOfSignature,
-} from "../internal/checker/exports.js";
+import { LinkStore_TryGet } from "../internal/core/linkstore.js";
+import { admitNativeChecker } from "../internal/checker/resource-admission.js";
 import {
   Checker_getIterationTypesOfGeneratorFunctionReturnType,
   Checker_getSignaturesOfType,
-  Checker_getSignatureFromDeclaration,
 } from "../internal/checker/checker/signatures.js";
 import type { Checker } from "../internal/checker/checker/state.js";
 import {
   Checker_checkExpressionCached,
-  Checker_checkYieldExpression,
   Checker_getCombinedNodeFlagsCached,
   Checker_getCompletedForOfSource,
+  Checker_getCompletedYieldSource,
   Checker_functionHasImplicitReturn,
 } from "../internal/checker/checker/syntax-checking.js";
 import {
   Checker_checkYieldStarWithExtensionSelection,
   Checker_GetTypeAtLocation,
-  Checker_getYieldedTypeOfYieldExpression,
   Checker_getTypeWithFacts,
   getKnownIteratorMethodTypeParameterBindings,
 } from "../internal/checker/checker/types.js";
@@ -78,7 +75,7 @@ import {
   TypeFlagsTypeParameter,
   Type_Types,
 } from "../internal/checker/types.js";
-import type { Type } from "../internal/checker/types.js";
+import type { Signature, Type } from "../internal/checker/types.js";
 import { getPropertyNameFromType } from "../internal/checker/utilities.js";
 import { TypeFactsNEUndefinedOrNull } from "../internal/checker/checker/state.js";
 import { TypeMapper_Map } from "../internal/checker/mapper.js";
@@ -104,6 +101,8 @@ export function resolveSourceCallableCompletionInfo(
 
 export interface ResolvedSourceGeneratorInfo {
   readonly declaration: Node;
+  readonly signature: Signature;
+  readonly resultDeclaration: GoPtr<Node>;
   readonly generatorKind: "sync" | "async";
   readonly sourceReturnType: Type;
   readonly iterationTypes: ResolvedSourceIterationTypes;
@@ -206,21 +205,21 @@ export interface ResolvedSourceResourceManagementInfo {
 }
 
 export function resolveSourceGeneratorInfo(
-  checker: GoPtr<Checker>,
-  declaration: GoPtr<Node>,
+  checker: Checker,
+  sourceFile: SourceFile,
+  declaration: Node,
 ): GoPtr<ResolvedSourceGeneratorInfo> {
-  if (checker === undefined || declaration === undefined) {
-    return undefined;
-  }
+  admitNativeChecker(checker, "work");
+  if (LinkStore_TryGet(checker.sourceFileLinks, sourceFile)?.typeChecked !== true) return undefined;
+  admitNativeChecker(checker, "work");
+  const signature = LinkStore_TryGet(checker.signatureLinks, declaration)?.resolvedSignature;
+  if (signature === undefined || signature.declaration !== declaration) return undefined;
+  admitNativeChecker(checker, "work");
   const functionFlags = GetFunctionFlags(declaration);
   if ((functionFlags & FunctionFlagsGenerator) === 0) {
     return undefined;
   }
-  const signature = Checker_getSignatureFromDeclaration(checker, declaration);
-  if (signature === undefined) {
-    return undefined;
-  }
-  const sourceReturnType = Checker_GetReturnTypeOfSignature(checker, signature);
+  const sourceReturnType = signature.resolvedReturnType;
   if (sourceReturnType === undefined) {
     return undefined;
   }
@@ -241,8 +240,13 @@ export function resolveSourceGeneratorInfo(
     return undefined;
   }
   const returnTypeBinding = resolveGeneratorReturnTypeBinding(checker, sourceReturnType, asynchronous, returnType);
+  admitNativeChecker(checker, "work");
+  const primary = primaryDeclaration(checker, sourceReturnType.symbol);
+  admitNativeChecker(checker, "retained", 2);
   return Object.freeze({
     declaration,
+    signature,
+    resultDeclaration: primary !== undefined && (IsInterfaceDeclaration(primary) || IsClassDeclaration(primary)) ? primary : undefined,
     generatorKind: asynchronous ? "async" : "sync",
     sourceReturnType,
     iterationTypes: Object.freeze({ yieldType, returnType, nextType }),
@@ -256,6 +260,7 @@ function resolveGeneratorReturnTypeBinding(
   asynchronous: boolean,
   returnType: Type,
 ): ResolvedSourceGeneratorInfo["returnTypeBinding"] {
+  admitNativeChecker(checker, "work");
   const method = Checker_getPropertyOfType(checker, sourceReturnType, "return");
   if (method === undefined) return undefined;
   const methodType = Checker_getTypeWithFacts(checker, Checker_getTypeOfSymbol(checker, method), TypeFactsNEUndefinedOrNull);
@@ -267,50 +272,35 @@ function resolveGeneratorReturnTypeBinding(
   const parameterType = bindings?.returnParameter;
   if (parameterType === undefined || (parameterType.flags & TypeFlagsTypeParameter) === 0) return undefined;
   const argumentType = TypeMapper_Map(bindings!.mapper, parameterType);
-  const declarations = parameterType.symbol?.Declarations?.filter(IsTypeParameterDeclaration) ?? [];
-  if (argumentType === undefined || (resolver.resolveIterationType(argumentType, undefined) ?? argumentType) !== returnType ||
-    declarations.length !== 1) return undefined;
-  return Object.freeze({ declaration: declarations[0]!, parameterType, argumentType });
+  if (argumentType === undefined || (resolver.resolveIterationType(argumentType, undefined) ?? argumentType) !== returnType) return undefined;
+  const declarations = parameterType.symbol?.Declarations;
+  let declaration: GoPtr<Node>;
+  for (let index = 0; index < (declarations?.length ?? 0); index++) {
+    admitNativeChecker(checker, "work");
+    const candidate = declarations![index];
+    if (!IsTypeParameterDeclaration(candidate)) continue;
+    if (declaration !== undefined) return undefined;
+    declaration = candidate;
+  }
+  if (declaration === undefined) return undefined;
+  admitNativeChecker(checker, "retained");
+  return Object.freeze({ declaration, parameterType, argumentType });
 }
 
 export function resolveSourceYieldInfo(
-  checker: GoPtr<Checker>,
-  yieldExpression: GoPtr<Node>,
-  generator: GoPtr<ResolvedSourceGeneratorInfo>,
+  checker: Checker,
+  sourceFile: SourceFile,
+  yieldExpression: Node,
+  generatorOf: (declaration: Node) => GoPtr<ResolvedSourceGeneratorInfo>,
 ): GoPtr<ResolvedSourceYieldInfo> {
-  if (
-    checker === undefined
-    || yieldExpression === undefined
-    || generator === undefined
-    || !IsYieldExpression(yieldExpression)
-    || GetContainingFunction(yieldExpression) !== generator.declaration
-  ) {
-    return undefined;
-  }
-  const sourceResumeType = Checker_checkYieldExpression(checker, yieldExpression);
-  if (sourceResumeType === undefined) {
-    return undefined;
-  }
-  const expression = Node_Expression(yieldExpression);
-  const operandType = expression === undefined
-    ? checker.undefinedWideningType
-    : Checker_checkExpressionCached(checker, expression);
-  if (operandType === undefined) {
-    return undefined;
-  }
+  const completed = Checker_getCompletedYieldSource(checker, sourceFile, yieldExpression);
+  if (completed === undefined) return undefined;
+  const generator = generatorOf(completed.declaration);
+  if (generator === undefined || generator.declaration !== completed.declaration) return undefined;
+  const { expression, operandType, sourceYieldType, sourceResumeType, delegatedWith } = completed;
   const asynchronous = generator.generatorKind === "async";
-  const sourceYieldType = Checker_getYieldedTypeOfYieldExpression(
-    checker,
-    yieldExpression,
-    operandType,
-    generator.iterationTypes.nextType,
-    asynchronous,
-  );
-  if (sourceYieldType === undefined) {
-    return undefined;
-  }
-  const isDelegation = AsYieldExpression(yieldExpression)?.AsteriskToken !== undefined;
-  if (!isDelegation) {
+  if (delegatedWith === null) {
+    admitNativeChecker(checker, "retained", expression === undefined ? 1 : 2);
     return Object.freeze({
       yieldExpression,
       generator,
@@ -325,7 +315,7 @@ export function resolveSourceYieldInfo(
   const delegation = Checker_checkYieldStarWithExtensionSelection(
     checker,
     operandType,
-    generator.iterationTypes.nextType,
+    delegatedWith,
     asynchronous as bool,
   );
   if (delegation === undefined || expression === undefined) {
@@ -341,6 +331,7 @@ export function resolveSourceYieldInfo(
   ) {
     return undefined;
   }
+  admitNativeChecker(checker, "retained", 4);
   return Object.freeze({
     yieldExpression,
     generator,
@@ -384,8 +375,8 @@ export function resolveSourceWellKnownSymbolInfo(
         && Node_QuestionDotToken(expression) === undefined ? Node_Expression(expression) : undefined;
       const directGlobalReference = receiver !== undefined && IsIdentifier(receiver)
         && Checker_getResolvedSymbolOrNil(checker, receiver) === selected.globalReceiver;
-      const sourceDeclaration = primaryDeclaration(sourceSymbol);
-      const wellKnownDeclaration = primaryDeclaration(selected.symbol);
+      const sourceDeclaration = primaryDeclaration(checker, sourceSymbol);
+      const wellKnownDeclaration = primaryDeclaration(checker, selected.symbol);
       return Object.freeze({
         kind,
         expression,
@@ -582,7 +573,7 @@ function resolveDisposer(
   if (selectedType === undefined) {
     return undefined;
   }
-  const selectedDeclaration = primaryDeclaration(selectedSymbol);
+  const selectedDeclaration = primaryDeclaration(checker, selectedSymbol);
   return Object.freeze({
     sourceType,
     kind,
@@ -601,7 +592,16 @@ function nonNullishAlternatives(type: Type): readonly Type[] {
     && (alternative.flags & (TypeFlagsNull | TypeFlagsUndefined | TypeFlagsNever)) === 0);
 }
 
-function primaryDeclaration(symbol: GoPtr<Symbol>): GoPtr<Node> {
-  return symbol?.ValueDeclaration
-    ?? symbol?.Declarations?.find((declaration) => declaration !== undefined);
+function primaryDeclaration(checker: Checker, symbol: GoPtr<Symbol>): GoPtr<Node> {
+  if (symbol === undefined) return undefined;
+  const value = symbol.ValueDeclaration;
+  if (value !== undefined) return value;
+  const declarations = symbol.Declarations;
+  if (declarations === undefined) return undefined;
+  for (let index = 0; index < declarations.length; index++) {
+    admitNativeChecker(checker, "work");
+    const declaration = declarations[index];
+    if (declaration !== undefined) return declaration;
+  }
+  return undefined;
 }

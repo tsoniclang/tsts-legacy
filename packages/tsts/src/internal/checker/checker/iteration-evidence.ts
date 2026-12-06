@@ -192,6 +192,15 @@ export interface CompletedForOfSource {
   selection?: ExtensionCheckedIterationSelection;
 }
 
+export interface CompletedYieldSource {
+  readonly declaration: Node;
+  readonly expression: GoPtr<Node>;
+  readonly delegatedWith: Type | null;
+  readonly operandType: Type;
+  readonly sourceYieldType: Type;
+  readonly sourceResumeType: Type;
+}
+
 export interface ExtensionCheckedYieldStarResult {
   readonly sourceIterableType: Type;
   readonly iterationTypes: ExtensionSelectedIterationTypes;
@@ -222,20 +231,14 @@ export function freezeExtensionCheckedIterationSelection(
 }
 
 export function freezeExtensionCheckedYieldStarResult(
+  checker: GoPtr<Checker>,
   result: ExtensionCheckedYieldStarResult,
   asynchronous: boolean,
 ): ExtensionCheckedYieldStarResult {
-  return Object.freeze({
-    sourceIterableType: result.sourceIterableType,
-    iterationTypes: Object.freeze({ ...result.iterationTypes }),
-    mechanism: asynchronous
-      ? freezeForAwaitOfIterationMechanism(undefined,
-          result.mechanism as ExtensionForAwaitOfIterationMechanism,
-        )
-      : freezeForOfIterationMechanism(undefined,
-          result.mechanism as ExtensionForOfIterationMechanism,
-        ),
-  });
+  if (asynchronous) freezeForAwaitOfIterationMechanism(checker, result.mechanism as ExtensionForAwaitOfIterationMechanism);
+  else freezeForOfIterationMechanism(checker, result.mechanism as ExtensionForOfIterationMechanism);
+  Object.freeze(result.iterationTypes);
+  return Object.freeze(result);
 }
 
 export interface ExtensionIterationSelectionBudget {

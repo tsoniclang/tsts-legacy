@@ -37,7 +37,7 @@ import {
   createExtensionForInIterationSelection,
   freezeExtensionCheckedIterationSelection,
 } from "./iteration-evidence.js";
-import type { CompletedForOfSource, ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
+import type { CompletedForOfSource, CompletedYieldSource, ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
 import {
   CheckModeContextual, CheckModeInferential, CheckModeIsForSignatureHelp, CheckModeNormal, CheckModeSkipContextSensitive, CheckModeSkipGenericFunctions, InferenceFlagsSkippedGenericFunction, IterationTypeKindReturn, IterationTypeKindYield,
   IterationTypeKindNext, IterationUseForOf, IterationUseForAwaitOf, IterationUseSpread,
@@ -2540,6 +2540,7 @@ function checkSpreadExpressionWithIteration(
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.checkYieldExpression","kind":"method","status":"implemented","sigHash":"ca5351ce5b1396a25f75d6b3f3665519cc09ba0f1c550fec2775a1fa0cd8b7e8","bodyHash":"f74258dfa6dabc87032d5f3162d9e7cdb7e79fffda3d5920dc3f9b8f2711db4d"}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"Retains the original checked yield operand, enclosing generator and channel results on its completed node link; the service does not recheck the expression."}
  *
  * Go source:
  * func (c *Checker) checkYieldExpression(node *ast.Node) *Type {
@@ -2645,24 +2646,51 @@ export function Checker_checkYieldExpression(receiver: GoPtr<Checker>, node: GoP
   if (returnType !== undefined && yieldedType !== undefined) {
     Checker_checkTypeAssignableToAndOptionallyElaborate(receiver, yieldedType, signatureYieldType, OrElse(expression, node), expression, undefined, undefined);
   }
-  if (yieldExpr.AsteriskToken !== undefined) {
+  const delegated = yieldExpr.AsteriskToken !== undefined;
+  let result: GoPtr<Type>;
+  if (delegated) {
     const use = IfElse(isAsync, IterationUseAsyncYieldStar, IterationUseYieldStar);
-    return OrElse(Checker_getIterationTypeOfIterable(receiver, use, IterationTypeKindReturn, yieldExpressionType, expression), receiver!.anyType);
-  }
-  if (returnType !== undefined) {
-    return OrElse(Checker_getIterationTypeOfGeneratorFunctionReturnType(receiver, IterationTypeKindNext, returnType, isAsync), receiver!.anyType);
-  }
-  let t = Checker_getContextualIterationType(receiver, IterationTypeKindNext, fn);
-  if (t === undefined) {
-    t = receiver!.anyType;
-    if (receiver!.noImplicitAny && !expressionResultIsUnused(node)) {
-      const contextualType = Checker_getContextualType(receiver, node, ContextFlagsNone);
-      if (contextualType === undefined || IsTypeAny(contextualType)) {
-        Checker_error(receiver, node, X_yield_expression_implicitly_results_in_an_any_type_because_its_containing_generator_lacks_a_return_type_annotation);
+    result = OrElse(Checker_getIterationTypeOfIterable(receiver, use, IterationTypeKindReturn, yieldExpressionType, expression), receiver!.anyType);
+  } else if (returnType !== undefined) {
+    result = OrElse(Checker_getIterationTypeOfGeneratorFunctionReturnType(receiver, IterationTypeKindNext, returnType, isAsync), receiver!.anyType);
+  } else {
+    result = Checker_getContextualIterationType(receiver, IterationTypeKindNext, fn);
+    if (result === undefined) {
+      result = receiver!.anyType;
+      if (receiver!.noImplicitAny && !expressionResultIsUnused(node)) {
+        const contextualType = Checker_getContextualType(receiver, node, ContextFlagsNone);
+        if (contextualType === undefined || IsTypeAny(contextualType)) {
+          Checker_error(receiver, node, X_yield_expression_implicitly_results_in_an_any_type_because_its_containing_generator_lacks_a_return_type_annotation);
+        }
       }
     }
   }
-  return t;
+  if (node !== undefined && receiver!.saveDeferredDiagnostics && receiver!.flowLoopStack.length === 0) {
+    const checker = receiver!;
+    admitNativeChecker(checker, "work");
+    const previous = LinkStore_TryGet(checker.nodeLinks, node);
+    const delegatedWith = delegated ? signatureNextType : null;
+    if (result === undefined || yieldedType === undefined || yieldExpressionType === undefined || delegatedWith === undefined
+      || Checker_isErrorType(checker, result) || Checker_isErrorType(checker, yieldedType) || Checker_isErrorType(checker, yieldExpressionType)) {
+      if (previous !== undefined) delete previous.completedYield;
+    } else {
+      const known = previous?.completedYield;
+      if (known?.declaration !== fn || known.expression !== expression || known.delegatedWith !== delegatedWith
+        || known.operandType !== yieldExpressionType || known.sourceYieldType !== yieldedType || known.sourceResumeType !== result) {
+        admitNativeChecker(checker, "retained", previous === undefined ? 3 : 1);
+        const links = previous ?? LinkStore_Get(checker.nodeLinks, node)!;
+        links.completedYield = { declaration: fn, expression, delegatedWith, operandType: yieldExpressionType, sourceYieldType: yieldedType, sourceResumeType: result };
+      }
+    }
+  }
+  return result;
+}
+
+export function Checker_getCompletedYieldSource(checker: Checker, sourceFile: GoPtr<SourceFile>, node: Node): GoPtr<CompletedYieldSource> {
+  admitNativeChecker(checker, "work");
+  if (sourceFile === undefined || LinkStore_TryGet(checker.sourceFileLinks, sourceFile)?.typeChecked !== true) return undefined;
+  admitNativeChecker(checker, "work");
+  return LinkStore_TryGet(checker.nodeLinks, node)?.completedYield;
 }
 
 /**

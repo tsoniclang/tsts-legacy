@@ -8,11 +8,12 @@ import {
   KindVariableDeclaration,
   KindYieldExpression,
 } from "../internal/ast/generated/kinds.js";
-import { AsForInOrOfStatement } from "../internal/ast/generated/casts.js";
+import { AsForInOrOfStatement, AsYieldExpression } from "../internal/ast/generated/casts.js";
 import { Node_Expression } from "../internal/ast/ast.js";
 import { Type_Target, TypeFlagsBoolean, TypeFlagsNumberLike, TypeFlagsString } from "../internal/checker/types.js";
 import { createAstReader } from "./ast-reader.js";
 import { createTypeCheckerQueries } from "./type-checker.js";
+import type { NativeCheckerResult } from "../internal/checker/resource-admission.js";
 import {
   assertCleanSemanticDiagnostics,
   createProgram,
@@ -31,6 +32,11 @@ const disposalGlobals = `
     [Symbol.asyncDispose](): PromiseLike<void>;
   }
 `;
+
+function completed<Value>(result: NativeCheckerResult<Value, object>): Value {
+  assert.equal(result.kind, "complete");
+  return result.value;
+}
 
 test("paid synchronous iteration retains the exact acquire, next, result arms and close", () => {
   const { program, index } = createProgram(`
@@ -268,9 +274,11 @@ test("generator queries retain exact sync protocol and yield evidence", () => {
   const declaration = findNodesByKind(index, KindFunctionDeclaration)[0];
   const yieldExpression = findNodesByKind(index, KindYieldExpression)[0];
 
-  const generator = queries.getResolvedGeneratorInfo(declaration);
+  const generator = completed(queries.acquireResolvedGenerator(declaration, () => null));
   assert.equal(generator?.generatorKind, "sync");
   assert.ok(generator?.declaration === declaration);
+  assert.equal(generator.signature === queries.getSignatureFromDeclaration(declaration), true);
+  assert.equal(generator.resultDeclaration === queries.getPrimarySymbolDeclaration(queries.getTypeSymbol(generator.sourceReturnType)), true);
   assert.equal(
     generator?.iterationTypes.yieldType.flags & TypeFlagsNumberLike,
     generator?.iterationTypes.yieldType.flags,
@@ -278,13 +286,75 @@ test("generator queries retain exact sync protocol and yield evidence", () => {
   assert.equal(generator?.iterationTypes.returnType.flags & TypeFlagsString, TypeFlagsString);
   assert.equal(generator?.iterationTypes.nextType.flags & TypeFlagsBoolean, TypeFlagsBoolean);
 
-  const yielded = queries.getResolvedYieldInfo(yieldExpression);
-  assert.equal(yielded?.yieldKind, "value");
-  assert.ok(yielded?.generator === generator);
-  assert.equal(yielded?.sourceYieldType.flags & TypeFlagsNumberLike, yielded?.sourceYieldType.flags);
-  assert.equal(yielded?.sourceResumeType.flags & TypeFlagsBoolean, TypeFlagsBoolean);
-  assert.ok(yielded?.operand?.expression !== undefined);
-  assert.ok(queries.getResolvedYieldInfo(yieldExpression) === yielded);
+  const syntax = AsYieldExpression(yieldExpression);
+  assert.ok(syntax !== undefined);
+  const operand = syntax.Expression;
+  assert.ok(operand !== undefined);
+  const original = Object.getOwnPropertyDescriptor(syntax, "Expression");
+  assert.ok(original !== undefined);
+  Object.defineProperty(syntax, "Expression", { configurable: true, get() {
+    throw new Error("Reporting a completed yield must not check its authored operand again.");
+  } });
+  try {
+    const yielded = completed(queries.acquireResolvedYield(yieldExpression, () => null));
+    assert.equal(yielded?.yieldKind, "value");
+    assert.ok(yielded?.generator === generator);
+    assert.equal(yielded?.sourceYieldType.flags & TypeFlagsNumberLike, yielded?.sourceYieldType.flags);
+    assert.equal(yielded?.sourceResumeType.flags & TypeFlagsBoolean, TypeFlagsBoolean);
+    assert.ok(yielded?.operand?.expression === operand);
+    assert.ok(completed(queries.acquireResolvedYield(yieldExpression, () => null)) === yielded);
+  } finally {
+    Object.defineProperty(syntax, "Expression", original);
+  }
+});
+
+test("generator and yield acquisitions borrow only completed original occurrences and keep their first stop", () => {
+  const { program, index } = createProgram(`
+    function* inferred() { yield; return true; }
+    function* values(): Generator<number, string, boolean> { yield 3; return "done"; }
+  `, { noLib: false });
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const [inferred, values] = findNodesByKind(index, KindFunctionDeclaration);
+  const [bare, valued] = findNodesByKind(index, KindYieldExpression);
+  assert.ok(inferred && values && bare && valued);
+  assert.equal(queries.acquireResolvedYield(valued, () => null).kind, "unavailable");
+  assert.equal(queries.acquireResolvedGenerator(values, () => null).kind, "unavailable");
+  assertCleanSemanticDiagnostics(program, index);
+  const inferredGenerator = completed(queries.acquireResolvedGenerator(inferred, () => null));
+  const bareYield = completed(queries.acquireResolvedYield(bare, () => null));
+  assert.equal(bareYield.generator === inferredGenerator && bareYield.operand === undefined, true);
+  assert.equal(queries.acquireResolvedYield({ ...valued }, () => null).kind, "unavailable");
+  assert.equal(queries.acquireResolvedGenerator({ ...values }, () => null).kind, "unavailable");
+  const stop = { reason: "test admission" };
+  const unopened = { ...valued, get Kind(): never { throw new Error("Unadmitted yield kind"); } };
+  const first = queries.acquireResolvedYield(unopened, () => stop);
+  assert.equal(first.kind === "refused" && first.stop === stop, true);
+  const required = { work: 0, retained: 0 };
+  const offered = completed(queries.acquireResolvedYield(valued, (axis, units) => {
+    required[axis] += units;
+    return null;
+  }));
+  assert.equal(offered.yieldExpression === valued && offered.generator.declaration === values, true);
+  assert.ok(required.retained > 0 && required.work > 0);
+  let warmWork = 0;
+  const warm = completed(queries.acquireResolvedYield(valued, (axis, units) => {
+    assert.equal(axis, "work");
+    warmWork += units;
+    return null;
+  }));
+  assert.equal(warm === offered, true);
+  for (let cap = 0; cap < warmWork; cap++) {
+    let spent = 0;
+    const cut: NativeCheckerResult<typeof offered, typeof stop> = queries.acquireResolvedYield(valued, (axis, units) => {
+      assert.equal(axis, "work");
+      spent += units;
+      return spent > cap ? stop : null;
+    });
+    assert.equal(cut.kind === "refused" && cut.stop === stop && spent === cap + 1, true);
+  }
+  const independent = createTypeCheckerQueries(program, { sourceFile: index });
+  const retainedCut = independent.acquireResolvedYield(valued, axis => axis === "retained" ? stop : null);
+  assert.equal(retainedCut.kind === "refused" && retainedCut.stop === stop, true);
 });
 
 test("generator queries retain exact sync and async yield-star mechanisms", () => {
@@ -305,7 +375,7 @@ test("generator queries retain exact sync and async yield-star mechanisms", () =
   const yields = findNodesByKind(index, KindYieldExpression);
   assert.equal(yields.length, 2);
 
-  const sync = queries.getResolvedYieldInfo(yields[0]);
+  const sync = completed(queries.acquireResolvedYield(yields[0], () => null));
   assert.equal(sync?.yieldKind, "delegate");
   assert.equal(sync?.delegation?.kind, "synchronous-iterator-protocol");
   assert.equal(
@@ -315,7 +385,7 @@ test("generator queries retain exact sync and async yield-star mechanisms", () =
   assert.equal(sync?.delegation?.iterationTypes.returnType.flags & TypeFlagsString, TypeFlagsString);
   assert.equal(sync?.delegation?.iterationTypes.nextType.flags & TypeFlagsBoolean, TypeFlagsBoolean);
 
-  const async = queries.getResolvedYieldInfo(yields[1]);
+  const async = completed(queries.acquireResolvedYield(yields[1], () => null));
   assert.equal(async?.yieldKind, "delegate");
   assert.equal(async?.generator.generatorKind, "async");
   assert.equal(async?.delegation?.kind, "asynchronous-iterator-protocol");
@@ -342,11 +412,12 @@ test("generator return bindings retain the original role when instantiated numer
   for (const declaration of findNodesByKind(index, KindFunctionDeclaration)) {
     const name = ast.name(declaration);
     const label = name === undefined ? "anonymous" : ast.text(name);
-    const generator = queries.getResolvedGeneratorInfo(declaration);
+    const result = queries.acquireResolvedGenerator(declaration, () => null);
     if (label === "ordinary") {
-      assert.equal(generator === undefined, true, "ordinary return annotations have no generator role");
+      assert.equal(result.kind, "unavailable", "ordinary return annotations have no generator role");
       continue;
     }
+    const generator = completed(result);
     const binding = generator?.returnTypeBinding;
     assert.equal(generator !== undefined && generator.iterationTypes.yieldType === generator.iterationTypes.returnType, true,
       label + ": checked number identity cannot distinguish yield and return");
@@ -357,7 +428,7 @@ test("generator return bindings retain the original role when instantiated numer
       label + ": selection retains the actual formal declaration, including reordered inheritance");
     assert.equal(binding.argumentType === generator.iterationTypes.returnType && binding.parameterType !== binding.argumentType, true,
       label + ": formal and instantiated return types remain separate original identities");
-    assert.equal(queries.getResolvedGeneratorInfo(declaration) === generator, true, label + ": the original generator query is cached");
+    assert.equal(completed(queries.acquireResolvedGenerator(declaration, () => null)) === generator, true, label + ": the original generator query is cached");
   }
 });
 
@@ -524,8 +595,8 @@ test("control-flow evidence queries reject unrelated syntax", () => {
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const declaration = findNodesByKind(index, KindVariableDeclaration)[0];
 
-  assert.equal(queries.getResolvedGeneratorInfo(declaration), undefined);
-  assert.equal(queries.getResolvedYieldInfo(declaration), undefined);
+  assert.equal(queries.acquireResolvedGenerator(declaration, () => null).kind, "unavailable");
+  assert.equal(queries.acquireResolvedYield(declaration, () => null).kind, "unavailable");
   assert.equal(queries.getResolvedResourceManagementInfo(declaration), undefined);
   assert.equal(queries.getResolvedWellKnownSymbolInfo(declaration), undefined);
 });
