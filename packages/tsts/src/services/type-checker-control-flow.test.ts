@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Background } from "../go/context.js";
+import { Diagnostic_Code } from "../internal/ast/diagnostic.js";
+import { Program_GetSemanticDiagnostics } from "../internal/compiler/program.js";
 import {
+  KindAwaitExpression,
   KindComputedPropertyName,
   KindForOfStatement,
   KindFunctionDeclaration,
@@ -9,7 +13,7 @@ import {
   KindVariableDeclaration,
   KindYieldExpression,
 } from "../internal/ast/generated/kinds.js";
-import { AsForInOrOfStatement, AsYieldExpression } from "../internal/ast/generated/casts.js";
+import { AsAwaitExpression, AsForInOrOfStatement, AsYieldExpression } from "../internal/ast/generated/casts.js";
 import { Node_Expression } from "../internal/ast/ast.js";
 import { Type_Target, TypeFlagsBoolean, TypeFlagsNumberLike, TypeFlagsString } from "../internal/checker/types.js";
 import { createAstReader } from "./ast-reader.js";
@@ -38,6 +42,86 @@ function completed<Value>(result: NativeCheckerResult<Value, object>): Value {
   assert.equal(result.kind, "complete");
   return result.value;
 }
+
+test("await selections belong to the original completed occurrence, not its result type", () => {
+  const { program, index } = createProgram(`
+    interface Send { then(accept: (item: number) => void): void; }
+    async function read(first: Promise<number>, second: Promise<number>, scalar: number, structural: Send, opaque: unknown) {
+      await first; await second; await scalar; await structural; await opaque;
+    }
+  `, { noLib: false });
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const [first, second, scalar, structural, opaque] = findNodesByKind(index, KindAwaitExpression);
+  assert.ok(first && second && scalar && structural && opaque);
+  assert.equal(queries.acquireResolvedAwait(first, () => null).kind, "unavailable");
+  assertCleanSemanticDiagnostics(program, index);
+  const expression = Node_Expression(first);
+  const data = AsAwaitExpression(first)!;
+  const descriptor = Object.getOwnPropertyDescriptor(data, "Expression")!;
+  Object.defineProperty(data, "Expression", { configurable: true, get(): never { throw new Error("Reopened checked await operand"); } });
+  let native;
+  try { native = completed(queries.acquireResolvedAwait(first, () => null)); }
+  finally { Object.defineProperty(data, "Expression", descriptor); }
+  const other = completed(queries.acquireResolvedAwait(second, () => null));
+  const immediate = completed(queries.acquireResolvedAwait(scalar, () => null));
+  assert.ok(native.kind === "native-promise" && other.kind === "native-promise" && immediate.kind === "immediate");
+  assert.equal(native.occurrence === first && native.expression === expression, true);
+  assert.equal(other.occurrence === second && other.expression === Node_Expression(second) && other.expression !== native.expression, true);
+  assert.equal(native.target === Type_Target(native.operandType) && native.target === other.target && native.parameter === other.parameter, true);
+  assert.equal(native.parameter !== native.argument && native.argument === native.completion && other.completion === native.completion, true);
+  assert.equal(immediate.expression === Node_Expression(scalar) && immediate.operandType === native.completion, true);
+  const protocol = completed(queries.acquireResolvedAwait(structural, () => null));
+  assert.ok(protocol.kind === "thenable");
+  assert.equal(protocol.occurrence === structural && protocol.expression === Node_Expression(structural), true);
+  assert.equal(protocol.argument === native.argument && protocol.completion === native.completion, true);
+  assert.equal(protocol.method.declaration !== undefined && protocol.member.Declarations?.includes(protocol.method.declaration) === true, true);
+  assert.equal(protocol.callback.declaration !== undefined && protocol.callback !== protocol.method, true);
+  assert.equal(queries.acquireResolvedAwait(opaque, () => null).kind, "unavailable");
+  assert.equal(queries.acquireResolvedAwait({ ...first }, () => null).kind, "unavailable");
+  assert.equal(queries.acquireResolvedAwait(native.expression, () => null).kind, "unavailable");
+  const stop = { reason: "await admission" };
+  const unopened = { ...first, get Kind(): never { throw new Error("Unadmitted await kind"); } };
+  const refused = queries.acquireResolvedAwait(unopened, () => stop);
+  assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+  for (const occurrence of [first, scalar, structural]) {
+    const required = { work: 0, retained: 0 };
+    completed(queries.acquireResolvedAwait(occurrence, (axis, units) => { required[axis] += units; return null; }));
+    assert.ok(required.work > 0 && required.retained > 0);
+    for (const limited of ["work", "retained"] as const) {
+      for (let limit = 0; limit < required[limited]; limit++) {
+        let used = 0;
+        const cut = queries.acquireResolvedAwait(occurrence, (axis, units) => {
+          if (axis === limited) used += units;
+          return used > limit ? stop : null;
+        });
+        assert.equal(cut.kind === "refused" && cut.stop === stop, true);
+      }
+    }
+  }
+});
+
+test("one warm promised type cannot lend an unrelated then method or suppress the original await diagnostic", () => {
+  const { program, index } = createProgram(`
+    interface Left { then(ready: (item: string) => void): void; }
+    interface Right { then(ready: (item: string) => void): void; }
+    interface Many { then(ready: (item: string) => void): void; then(ready: (other: string) => void, extra?: boolean): void; }
+    interface Bad { then(ready: number): void; }
+    async function read(left: Left, right: Right, many: Many, bad: Bad) { await left; await right; await many; await bad; }
+  `, { noLib: false });
+  const original = Program_GetSemanticDiagnostics(program, Background(), index);
+  assert.deepEqual(original.map(Diagnostic_Code), [1320]);
+  const [left, right, many, bad] = findNodesByKind(index, KindAwaitExpression);
+  assert.ok(left && right && many && bad);
+  const queries = createTypeCheckerQueries(program, { sourceFile: index });
+  const first = completed(queries.acquireResolvedAwait(left, () => null));
+  const second = completed(queries.acquireResolvedAwait(right, () => null));
+  assert.ok(first.kind === "thenable" && second.kind === "thenable");
+  assert.equal(first.argument === second.argument && first.completion === second.completion, true);
+  assert.equal(first.member !== second.member && first.method !== second.method && first.callback !== second.callback, true);
+  assert.equal(queries.acquireResolvedAwait(many, () => null).kind, "unavailable");
+  assert.equal(queries.acquireResolvedAwait(bad, () => null).kind, "unavailable");
+  assert.equal(Program_GetSemanticDiagnostics(program, Background(), index)[0] === original[0], true);
+});
 
 test("paid synchronous iteration retains the exact acquire, next, result arms and close", () => {
   const { program, index } = createProgram(`

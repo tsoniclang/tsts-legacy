@@ -251,7 +251,7 @@ import { Exponentiation_cannot_be_performed_on_bigint_values_unless_the_target_o
 import { Checker_checkGrammarModifiers } from "../grammarchecks.js";
 import {
   ContextFlagsNone, TypeFlagsAnyOrUnknown, TypeFlagsNonPrimitive,
-  TypeFlagsInstantiableNonPrimitive, TypeFlagsNever, TypeFlagsPrimitive,
+  TypeFlagsInstantiableNonPrimitive, TypeFlagsNever, TypeFlagsObject, TypeFlagsPrimitive,
   TypeFlagsESSymbolLike, TypeFlagsBigIntLike, TypeFlagsUnion, TypeFlagsBooleanLike, TypeFlagsNumberLike, TypeFlagsStringLike,
 } from "../types.js";
 import { SymbolFlagsBlockScopedVariable, SymbolFlagsOptional, SymbolFlagsFunction, SymbolFlagsMethod } from "../../ast/generated/flags.js";
@@ -2330,10 +2330,28 @@ export function Checker_checkDeleteExpressionMustBeOptional(receiver: GoPtr<Chec
  */
 export function Checker_checkAwaitExpression(receiver: GoPtr<Checker>, node: GoPtr<Node>, constructionOwner?: LiteralConstructionOwner): GoPtr<Type> {
   Checker_checkGrammarAwaitOrAwaitUsing(receiver, node);
-  const operandType = Checker_checkExpression(receiver, Node_Expression(node), constructionOwner);
+  const expression = Node_Expression(node);
+  const operandType = Checker_checkExpression(receiver, expression, constructionOwner);
   const awaitedType = Checker_checkAwaitedType(receiver, operandType, true, node, Type_of_await_operand_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member);
   if (awaitedType === operandType && !Checker_isErrorType(receiver, awaitedType) && (operandType!.flags & TypeFlagsAnyOrUnknown) === 0) {
     Checker_addErrorOrSuggestion(receiver, false, createDiagnosticForNode(node, X_await_has_no_effect_on_the_type_of_this_expression));
+  }
+  if (node !== undefined && receiver !== undefined && receiver.saveDeferredDiagnostics && receiver.flowLoopStack.length === 0) {
+    admitNativeChecker(receiver, "work", 2);
+    const previous = LinkStore_TryGet(receiver.nodeLinks, node);
+    const route = operandType === undefined ? undefined : (operandType.flags & TypeFlagsPrimitive) !== 0 && operandType === awaitedType
+      ? "immediate" : (operandType.flags & TypeFlagsObject) !== 0 && operandType !== awaitedType ? receiver.promisedTypes?.get(operandType) : undefined;
+    if (expression === undefined || operandType === undefined || awaitedType === undefined || Checker_isErrorType(receiver, operandType)
+      || Checker_isErrorType(receiver, awaitedType) || route === undefined || route !== "immediate" && route.kind === "unselected") {
+      if (previous !== undefined) delete previous.completedAwait;
+    } else {
+      const known = previous?.completedAwait;
+      if (known?.expression !== expression || known.operandType !== operandType || known.completion !== awaitedType || known.route !== route) {
+        admitNativeChecker(receiver, "retained", previous === undefined ? 3 : 1);
+        const links = previous ?? LinkStore_Get(receiver.nodeLinks, node)!;
+        links.completedAwait = { expression, operandType, completion: awaitedType, route };
+      }
+    }
   }
   return awaitedType;
 }

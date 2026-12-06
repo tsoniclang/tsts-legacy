@@ -7,7 +7,7 @@ import { Background } from "../go/context.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
 import { AsSourceFile, Node_Arguments, Node_Expression, Node_PropertyNameOrName, Node_Symbol, Node_Text, SourceFile_FileName, SourceFile_Path } from "../internal/ast/ast.js";
 import { AsExportDeclaration } from "../internal/ast/generated/casts.js";
-import { KindForOfStatement, KindSourceFile, KindYieldExpression } from "../internal/ast/generated/kinds.js";
+import { KindAwaitExpression, KindForOfStatement, KindSourceFile, KindYieldExpression } from "../internal/ast/generated/kinds.js";
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Node_Name } from "../internal/ast/spine.js";
 import type { Symbol } from "../internal/ast/symbol.js";
@@ -143,6 +143,7 @@ import { ContextFlagsNone, SignatureKindCall, SignatureKindConstruct, TypeFlagsN
 import { Number_String } from "../internal/jsnum/string.js";
 import {
   resolveSourceAsyncFunctionInfo,
+  resolveSourceAwaitInfo,
   completedSourceCallableEnd,
   resolveSourceGeneratorInfo,
   resolveSourceResourceManagementInfo,
@@ -155,6 +156,7 @@ export type { ResolvedSourceFlowCondition, ResolvedSourceFlowConditionInfo } fro
 
 export type {
   ResolvedSourceAsyncFunctionInfo,
+  ResolvedSourceAwaitInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceWellKnownSymbolInfo,
@@ -162,6 +164,7 @@ export type {
 } from "./source-control-flow-evidence.js";
 import type {
   ResolvedSourceAsyncFunctionInfo,
+  ResolvedSourceAwaitInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceWellKnownSymbolInfo,
@@ -351,6 +354,8 @@ export interface TypeCheckerQueries {
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceGeneratorInfo, Stop>;
   readonly acquireResolvedAsyncFunction: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceAsyncFunctionInfo, Stop>;
+  readonly acquireResolvedAwait: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceAwaitInfo, Stop>;
   readonly acquireResolvedYield: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceYieldInfo, Stop>;
   readonly getResolvedWellKnownSymbolInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceWellKnownSymbolInfo>;
@@ -727,6 +732,8 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
           resolveSourceFlowConditionInfo(checker, node))),
     acquireResolvedGenerator: (node, admit) => readOccurrence(node, admit, readGenerator),
     acquireResolvedAsyncFunction: (node, admit) => readOccurrence(node, admit, resolveSourceAsyncFunctionInfo),
+    acquireResolvedAwait: (node, admit) => readOccurrence(node, admit, (checker, file, occurrence, kind) =>
+      kind === KindAwaitExpression ? resolveSourceAwaitInfo(checker, file, occurrence) : undefined),
     acquireResolvedYield: (node, admit) => readOccurrence(node, admit, (checker, sourceFile, occurrence, kind) => {
       if (kind !== KindYieldExpression) return undefined;
       admitNativeChecker(checker, "work");
