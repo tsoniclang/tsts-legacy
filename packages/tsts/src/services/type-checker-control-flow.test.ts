@@ -4,6 +4,7 @@ import {
   KindComputedPropertyName,
   KindForOfStatement,
   KindFunctionDeclaration,
+  KindInterfaceDeclaration,
   KindMethodDeclaration,
   KindVariableDeclaration,
   KindYieldExpression,
@@ -399,16 +400,22 @@ test("generator return bindings retain the original role when instantiated numer
     type Aliased = Generator<Left, Right, unknown>;
     interface Reordered<Result, Yield> extends Generator<Yield, Result, unknown> {}
     interface Inherited extends Generator<Left, Right, unknown> {}
+    interface NonForwarding<Unused> extends Generator<Left, Right, unknown> {}
     function* direct(): Generator<Left, Right, unknown> { yield 1; return 2; }
     function* aliased(): Aliased { yield 1; return 2; }
     function* inherited(): Reordered<Right, Left> { yield 1; return 2; }
     function* closedInherited(): Inherited { yield 1; return 2; }
+    function* unforwarded(): NonForwarding<Right> { yield 1; return 2; }
     async function* asynchronous(): AsyncGenerator<Left, Right, unknown> { yield 1; return 2; }
     function ordinary(): number { return 2; }
   `, { noLib: false });
   assertCleanSemanticDiagnostics(program, index);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const ast = createAstReader();
+  const reordered = findNodesByKind(index, KindInterfaceDeclaration).find(node => ast.text(ast.name(node)) === "Reordered");
+  assert.ok(reordered !== undefined);
+  const [resultFormal, yieldFormal] = ast.typeParameters(reordered);
+  assert.ok(resultFormal !== undefined && yieldFormal !== undefined && resultFormal !== yieldFormal);
   for (const declaration of findNodesByKind(index, KindFunctionDeclaration)) {
     const name = ast.name(declaration);
     const label = name === undefined ? "anonymous" : ast.text(name);
@@ -428,6 +435,9 @@ test("generator return bindings retain the original role when instantiated numer
       label + ": selection retains the actual formal declaration, including reordered inheritance");
     assert.equal(binding.argumentType === generator.iterationTypes.returnType && binding.parameterType !== binding.argumentType, true,
       label + ": formal and instantiated return types remain separate original identities");
+    const expectedFormal: typeof binding.resultParameter = label === "inherited" ? resultFormal :
+      label === "closedInherited" || label === "unforwarded" ? undefined : binding.declaration;
+    assert.equal(binding.resultParameter === expectedFormal, true, label + ": only the directly forwarded source parameter is a result slot");
     assert.equal(completed(queries.acquireResolvedGenerator(declaration, () => null)) === generator, true, label + ": the original generator query is cached");
   }
 });

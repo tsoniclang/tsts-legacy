@@ -636,7 +636,7 @@ function interfaceDeclarations(checker: Checker, target: Type): readonly [Node, 
   return fragments === undefined ? undefined : Object.freeze(fragments);
 }
 
-function completedTypeArgument(checker: Checker, type: Type, parameter: Type): GoPtr<Type> {
+export function completedTypeArgument(checker: Checker, type: Type, parameter: Type): GoPtr<Type> {
   admitNativeChecker(checker, "work");
   if (!hasFlags(type, TypeFlagsObject) || (type.objectFlags & ObjectFlagsReference) === 0) return undefined;
   const target = Type_Target(type);
