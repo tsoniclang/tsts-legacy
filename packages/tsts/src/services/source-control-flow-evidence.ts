@@ -104,6 +104,13 @@ export function resolveSourceCallableCompletionInfo(
   });
 }
 
+interface GeneratorChannelBinding {
+  readonly declaration: Node;
+  readonly resultParameter: GoPtr<Node>;
+  readonly parameterType: Type;
+  readonly argumentType: Type;
+}
+
 export interface ResolvedSourceGeneratorInfo {
   readonly declaration: Node;
   readonly signature: Signature;
@@ -111,12 +118,9 @@ export interface ResolvedSourceGeneratorInfo {
   readonly generatorKind: "sync" | "async";
   readonly sourceReturnType: Type;
   readonly iterationTypes: ResolvedSourceIterationTypes;
-  readonly returnTypeBinding?: {
-    readonly declaration: Node;
-    readonly resultParameter: GoPtr<Node>;
-    readonly parameterType: Type;
-    readonly argumentType: Type;
-  };
+  readonly yieldTypeBinding: GoPtr<GeneratorChannelBinding>;
+  readonly returnTypeBinding: GoPtr<GeneratorChannelBinding>;
+  readonly nextTypeBinding: GoPtr<GeneratorChannelBinding>;
 }
 
 export interface ResolvedSourceIterationTypes {
@@ -245,7 +249,15 @@ export function resolveSourceGeneratorInfo(
   ) {
     return undefined;
   }
-  const returnTypeBinding = resolveGeneratorReturnTypeBinding(checker, sourceReturnType, asynchronous, returnType);
+  const resolver = asynchronous ? checker.asyncIterationTypesResolver : checker.syncIterationTypesResolver;
+  const target = generatorResultTarget(checker, sourceReturnType);
+  const returned = generatorMethod(checker, sourceReturnType, resolver, "return");
+  const originalReturn = returned === undefined ? undefined : generatorMethod(checker, target, resolver, "return");
+  const returnTypeBinding = generatorChannelBinding(checker, sourceReturnType, returned, originalReturn, "returnParameter", returnType, resolver);
+  const next = generatorMethod(checker, sourceReturnType, resolver, "next");
+  const originalNext = next === undefined ? undefined : generatorMethod(checker, target, resolver, "next");
+  const yieldTypeBinding = generatorChannelBinding(checker, sourceReturnType, next, originalNext, "yieldParameter", yieldType, resolver);
+  const nextTypeBinding = generatorChannelBinding(checker, sourceReturnType, next, originalNext, "nextParameter", nextType, resolver);
   admitNativeChecker(checker, "work");
   const primary = primaryDeclaration(checker, sourceReturnType.symbol);
   admitNativeChecker(checker, "retained", 2);
@@ -256,52 +268,48 @@ export function resolveSourceGeneratorInfo(
     generatorKind: asynchronous ? "async" : "sync",
     sourceReturnType,
     iterationTypes: Object.freeze({ yieldType, returnType, nextType }),
-    ...(returnTypeBinding === undefined ? {} : { returnTypeBinding }),
+    yieldTypeBinding, returnTypeBinding, nextTypeBinding,
   });
 }
 
-function resolveGeneratorReturnTypeBinding(
-  checker: Checker,
-  sourceReturnType: Type,
-  asynchronous: boolean,
-  returnType: Type,
-): ResolvedSourceGeneratorInfo["returnTypeBinding"] {
-  const resolver = asynchronous ? checker.asyncIterationTypesResolver : checker.syncIterationTypesResolver;
-  if (resolver === undefined) return undefined;
-  const bindings = generatorReturnMethod(checker, sourceReturnType, resolver);
-  const parameterType = bindings?.returnParameter;
+type KnownMethod = ReturnType<typeof getKnownIteratorMethodTypeParameterBindings>;
+type ChannelParameter = "returnParameter" | "yieldParameter" | "nextParameter";
+
+function generatorChannelBinding(checker: Checker, receiver: Type, bindings: KnownMethod, original: KnownMethod,
+  role: ChannelParameter, channel: Type, resolver: GoPtr<IterationTypesResolver>): GoPtr<GeneratorChannelBinding> {
+  const parameterType = bindings?.[role];
   if (parameterType === undefined || (parameterType.flags & TypeFlagsTypeParameter) === 0) return undefined;
   const argumentType = bindings?.mapper === undefined ? parameterType : TypeMapper_Map(bindings.mapper, parameterType);
-  if (argumentType === undefined || (resolver.resolveIterationType(argumentType, undefined) ?? argumentType) !== returnType) return undefined;
+  if (argumentType === undefined || resolver === undefined) return undefined;
+  const selected = role === "nextParameter" ? argumentType : resolver.resolveIterationType(argumentType, undefined);
+  if (selected !== channel) return undefined;
   const declaration = singleParameterDeclaration(checker, parameterType);
   if (declaration === undefined) return undefined;
-  const resultParameter = generatorResultParameter(checker, sourceReturnType, resolver, parameterType, declaration, argumentType);
+  const forwarded = original?.[role] !== parameterType ? undefined :
+    original.mapper === undefined ? parameterType : TypeMapper_Map(original.mapper, parameterType);
+  const resultParameter = forwarded === undefined || (forwarded.flags & TypeFlagsTypeParameter) === 0 ||
+    completedTypeArgument(checker, receiver, forwarded) !== argumentType ? undefined :
+    forwarded === parameterType ? declaration : singleParameterDeclaration(checker, forwarded);
   admitNativeChecker(checker, "retained");
   return Object.freeze({ declaration, resultParameter, parameterType, argumentType });
 }
 
-function generatorReturnMethod(checker: Checker, receiver: Type, resolver: IterationTypesResolver) {
+function generatorMethod(checker: Checker, receiver: GoPtr<Type>, resolver: GoPtr<IterationTypesResolver>, name: "return" | "next"): KnownMethod {
+  if (receiver === undefined || resolver === undefined) return undefined;
   admitNativeChecker(checker, "work");
-  const method = Checker_getPropertyOfType(checker, receiver, "return");
+  const method = Checker_getPropertyOfType(checker, receiver, name);
   if (method === undefined) return undefined;
   const methodType = Checker_getTypeWithFacts(checker, Checker_getTypeOfSymbol(checker, method), TypeFactsNEUndefinedOrNull);
   if (methodType === undefined) return undefined;
-  return getKnownIteratorMethodTypeParameterBindings(methodType, resolver, "return",
+  return getKnownIteratorMethodTypeParameterBindings(methodType, resolver, name,
     Checker_getSignaturesOfType(checker, methodType, SignatureKindCall));
 }
 
-function generatorResultParameter(checker: Checker, receiver: Type, resolver: IterationTypesResolver,
-  protocolParameter: Type, protocolDeclaration: Node, actual: Type): GoPtr<Node> {
+function generatorResultTarget(checker: Checker, receiver: Type): GoPtr<Type> {
   admitNativeChecker(checker, "work");
   if ((receiver.flags & TypeFlagsObject) === 0 || (receiver.objectFlags & ObjectFlagsReference) === 0) return undefined;
   const target = Type_Target(receiver);
-  if (target === undefined || (target.objectFlags & ObjectFlagsClassOrInterface) === 0) return undefined;
-  const symbolic = generatorReturnMethod(checker, target, resolver);
-  if (symbolic === undefined || symbolic.returnParameter !== protocolParameter) return undefined;
-  const forwarded = symbolic.mapper === undefined ? protocolParameter : TypeMapper_Map(symbolic.mapper, protocolParameter);
-  if (forwarded === undefined || (forwarded.flags & TypeFlagsTypeParameter) === 0) return undefined;
-  if (completedTypeArgument(checker, receiver, forwarded) !== actual) return undefined;
-  return forwarded === protocolParameter ? protocolDeclaration : singleParameterDeclaration(checker, forwarded);
+  return target !== undefined && (target.objectFlags & ObjectFlagsClassOrInterface) !== 0 ? target : undefined;
 }
 
 function singleParameterDeclaration(checker: Checker, parameterType: Type): GoPtr<Node> {

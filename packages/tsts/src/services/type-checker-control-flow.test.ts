@@ -399,11 +399,13 @@ test("generator return bindings retain the original role when instantiated numer
     type Right = number;
     type Aliased = Generator<Left, Right, unknown>;
     interface Reordered<Result, Yield> extends Generator<Yield, Result, unknown> {}
+    interface Permuted<Incoming, Result, Yield> extends Generator<Yield, Result, Incoming> {}
     interface Inherited extends Generator<Left, Right, unknown> {}
     interface NonForwarding<Unused> extends Generator<Left, Right, unknown> {}
     function* direct(): Generator<Left, Right, unknown> { yield 1; return 2; }
     function* aliased(): Aliased { yield 1; return 2; }
     function* inherited(): Reordered<Right, Left> { yield 1; return 2; }
+    function* allRoles(): Permuted<number,Right,Left> { const sent = yield 1; return sent; }
     function* closedInherited(): Inherited { yield 1; return 2; }
     function* unforwarded(): NonForwarding<Right> { yield 1; return 2; }
     async function* asynchronous(): AsyncGenerator<Left, Right, unknown> { yield 1; return 2; }
@@ -416,6 +418,10 @@ test("generator return bindings retain the original role when instantiated numer
   assert.ok(reordered !== undefined);
   const [resultFormal, yieldFormal] = ast.typeParameters(reordered);
   assert.ok(resultFormal !== undefined && yieldFormal !== undefined && resultFormal !== yieldFormal);
+  const permuted = findNodesByKind(index, KindInterfaceDeclaration).find(node => ast.text(ast.name(node)) === "Permuted");
+  assert.ok(permuted !== undefined);
+  const [incoming, completion, yielded] = ast.typeParameters(permuted);
+  assert.ok(incoming !== undefined && completion !== undefined && yielded !== undefined);
   for (const declaration of findNodesByKind(index, KindFunctionDeclaration)) {
     const name = ast.name(declaration);
     const label = name === undefined ? "anonymous" : ast.text(name);
@@ -435,9 +441,20 @@ test("generator return bindings retain the original role when instantiated numer
       label + ": selection retains the actual formal declaration, including reordered inheritance");
     assert.equal(binding.argumentType === generator.iterationTypes.returnType && binding.parameterType !== binding.argumentType, true,
       label + ": formal and instantiated return types remain separate original identities");
-    const expectedFormal: typeof binding.resultParameter = label === "inherited" ? resultFormal :
+    const expectedFormal: typeof binding.resultParameter = label === "inherited" ? resultFormal : label === "allRoles" ? completion :
       label === "closedInherited" || label === "unforwarded" ? undefined : binding.declaration;
     assert.equal(binding.resultParameter === expectedFormal, true, label + ": only the directly forwarded source parameter is a result slot");
+    const outgoing = generator.yieldTypeBinding;
+    const sent = generator.nextTypeBinding;
+    assert.ok(outgoing !== undefined && sent !== undefined);
+    assert.equal(outgoing.declaration !== binding.declaration && sent.declaration !== binding.declaration &&
+      outgoing.declaration !== sent.declaration, true, label + ": the three protocol declarations are distinct");
+    assert.equal(outgoing.argumentType === generator.iterationTypes.yieldType && sent.argumentType === generator.iterationTypes.nextType, true);
+    const canonical = label === "direct" || label === "aliased" || label === "asynchronous";
+    assert.equal(outgoing.resultParameter === (canonical ? outgoing.declaration : label === "inherited" ? yieldFormal :
+      label === "allRoles" ? yielded : undefined), true, label + ": yielded source parameter");
+    assert.equal(sent.resultParameter === (canonical ? sent.declaration : label === "allRoles" ? incoming : undefined), true,
+      label + ": sent source parameter");
     assert.equal(completed(queries.acquireResolvedGenerator(declaration, () => null)) === generator, true, label + ": the original generator query is cached");
   }
 });
