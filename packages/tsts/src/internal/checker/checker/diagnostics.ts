@@ -859,7 +859,7 @@ export function checkInvocationCallee(receiver: GoPtr<Checker>, t: GoPtr<Type>, 
 }
 
 export function checkMemberReceiver(receiver: GoPtr<Checker>, t: GoPtr<Type>, access: Node): GoPtr<Type> {
-  const checked = checkNonNullTypeWithReporter(receiver, t, Node_Expression(access), Checker_reportObjectPossiblyNullOrUndefinedError, access);
+  const checked = checkNonNullTypeWithReporter(receiver, t, Node_Expression(access), reportNullableObjectDiagnostic, access);
   return checked !== undefined && "code" in checked ? receiver!.errorType : checked;
 }
 
@@ -920,7 +920,11 @@ function checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t: GoPtr<Type>, 
  * 	}
  * }
  */
-export function Checker_reportObjectPossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): GoPtr<Diagnostic> {
+export function Checker_reportObjectPossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): void {
+  reportNullableObjectDiagnostic(receiver, node, facts);
+}
+
+function reportNullableObjectDiagnostic(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): GoPtr<Diagnostic> {
   let nodeText = "";
   if (IsEntityNameExpression(node)) {
     nodeText = entityNameToString(node);

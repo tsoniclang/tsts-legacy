@@ -99,8 +99,30 @@ export function borrowedSourceTypeAnswer(checker: Checker, anchor: Node, type: T
   return readSourceTypeAnswer(checker, anchor, type, admits, !errorExpression);
 }
 
-function errorOperandSource(checker: Checker, operand: Node | undefined): Node | undefined {
-  const answer = sourceTypeAnswer(checker, operand, checker.errorType);
+function retainErrorSource(checker: Checker, result: Node, type: Type | undefined, source: BorrowedTypeSource | undefined): void {
+  if (source === undefined) return;
+  const links = LinkStore_Get(checker.typeNodeLinks, result)!;
+  if (links.resolutionFailure !== undefined || links.grammarFailure !== undefined || links.declarationFailure !== undefined) return;
+  links.resolvedType = type;
+  links.resolvedTypeSource = source;
+}
+
+export function retainFailedPropertySource(checker: Checker, result: Node, mode: CheckMode, type: Type, property: Symbol | undefined): void {
+  if (mode !== CheckModeNormal || checker.flowLoopStack.length !== 0) return;
+  const declaration = property?.ValueDeclaration;
+  if (declaration !== undefined && IsPropertySignatureDeclaration(declaration)
+    && property?.Declarations?.length === 1 && property.Declarations[0] === declaration && Node_Symbol(declaration) === property)
+    retainErrorSource(checker, result, type, Node_Type(declaration));
+}
+
+export function retainFailedReceiverSource(checker: Checker, result: Node, mode: CheckMode, type: Type | undefined,
+  operand: Node | undefined, operandType: Type): void {
+  if (mode === CheckModeNormal && checker.flowLoopStack.length === 0)
+    retainErrorSource(checker, result, type, errorOperandSource(checker, operand, operandType));
+}
+
+function errorOperandSource(checker: Checker, operand: Node | undefined, type = checker.errorType): Node | undefined {
+  const answer = sourceTypeAnswer(checker, operand, type);
   if (answer === undefined) return undefined;
   const source = answer.borrowedFrom;
   if (source !== undefined) return "Kind" in source ? source : operand;
@@ -138,12 +160,7 @@ export function retainErrorOperandSource(checker: Checker, result: Node | undefi
   const second = errorOperandSource(checker, right);
   const source = first === undefined || second === undefined || first === second
     ? first ?? second : [first, second] as const;
-  if (source === undefined) return;
-  const type = checker.errorType;
-  const links = LinkStore_Get(checker.typeNodeLinks, result)!;
-  if (links.resolvedType === type && links.resolutionFailure !== undefined) return;
-  links.resolvedType = type;
-  links.resolvedTypeSource = source;
+  retainErrorSource(checker, result, checker.errorType, source);
 }
 
 function completedTypeSource(retained: TypeNodeLinks): BorrowedTypeSource | IndexedTypeReadSource | undefined {

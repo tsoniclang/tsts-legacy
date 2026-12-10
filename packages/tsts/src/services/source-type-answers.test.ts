@@ -18,6 +18,38 @@ import { Node_Arguments, Node_Expression, Node_Type, SourceFile_Text } from "../
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Diagnostic_End, Diagnostic_Pos, type Diagnostic } from "../internal/ast/diagnostic.js";
 
+for (const checkers of [1, 4]) test(`a failed property type borrows the original annotation across member reads with ${checkers} checkers`, () => {
+  const declarations = "export interface Model { required:MissingFirst; optional?:MissingSecond; good?:string; }";
+  const main = `import type {Model} from "./model.js";
+    declare const model:Model;
+    model.required; model.optional; model["required"]; model["optional"]; model.required.more; model.optional["more"]; model.good;`;
+  const files = { "/properties/core.d.ts": testCoreDeclarations, "/properties/model.ts": declarations, "/properties/main.ts": main };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/properties", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile("/properties/main.ts");
+  const model = checked.getSourceFile("/properties/model.ts");
+  assert.ok(file && model);
+  const { checker, typeShape, ast } = checked.getSourceFileQueries(file);
+  const diagnostics = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(diagnostics.map(row => [row.file === model, row.code, Diagnostic_Pos(row)]),
+    [[true, 2304, declarations.indexOf("MissingFirst")], [true, 2304, declarations.indexOf("MissingSecond")]]);
+  const statements = findNodes(file, ast.children, ast.is.IsExpressionStatement);
+  const expected = [diagnostics[0], diagnostics[1], diagnostics[0], diagnostics[1], diagnostics[0], diagnostics[1], undefined];
+  assert.equal(statements.length, expected.length);
+  for (const [index, statement] of statements.entries()) {
+    const node = Node_Expression(statement);
+    const stop = { index };
+    const cut = checker.acquireSourceType({ kind: "expression", node }, () => stop);
+    assert.equal(cut.kind === "refused" && cut.stop === stop, true);
+    const answer = checker.acquireSourceType({ kind: "expression", node }, () => null);
+    assert.ok(answer.kind === "complete");
+    assert.equal(typeShape.isError(answer.value.type), index === 1 || index === 3 || index === 4 || index === 5);
+    assert.equal(answer.value.causes.length, Number(expected[index] !== undefined), `statement ${index}`);
+    assert.equal(answer.value.causes[0] === expected[index], true);
+  }
+});
+
 for (const checkers of [1, 4]) test(`inaccessible members retain the issuing diagnostic as well as the recovery type with ${checkers} checkers`, () => {
   const fileName = "/access/main.ts";
   const text = `class Cell {
