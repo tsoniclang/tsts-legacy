@@ -8279,13 +8279,13 @@ export function Checker_checkPropertyAccessibilityAtLocation(receiver: GoPtr<Che
   if (isSuper) {
     if ((flags & ModifierFlagsAbstract) !== 0) {
       if (errorNode !== undefined) {
-        Checker_error(receiver, errorNode, Abstract_method_0_in_class_1_cannot_be_accessed_via_super_expression, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, Checker_getDeclaringClass(receiver, prop)));
+        reportMemberAccessFailure(receiver!, location, errorNode, Abstract_method_0_in_class_1_cannot_be_accessed_via_super_expression, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, Checker_getDeclaringClass(receiver, prop)));
       }
       return false as bool;
     }
     if ((flags & ModifierFlagsStatic) === 0 && Some(prop!.Declarations ?? [], isClassInstanceProperty)) {
       if (errorNode !== undefined) {
-        Checker_error(receiver, errorNode, Class_field_0_defined_by_the_parent_class_is_not_accessible_in_the_child_class_via_super, Checker_symbolToString(receiver, prop));
+        reportMemberAccessFailure(receiver!, location, errorNode, Class_field_0_defined_by_the_parent_class_is_not_accessible_in_the_child_class_via_super, Checker_symbolToString(receiver, prop));
       }
       return false as bool;
     }
@@ -8300,7 +8300,7 @@ export function Checker_checkPropertyAccessibilityAtLocation(receiver: GoPtr<Che
     const parentSymbol = Checker_getParentOfSymbol(receiver, prop);
     if (parentSymbol !== undefined && (parentSymbol!.Flags & SymbolFlagsClass) !== 0 && Checker_isNodeUsedDuringClassInitialization(receiver, location)) {
       if (errorNode !== undefined) {
-        Checker_error(receiver, errorNode, Abstract_property_0_in_class_1_cannot_be_accessed_in_the_constructor, Checker_symbolToString(receiver, prop), Checker_symbolToString(receiver, parentSymbol));
+        reportMemberAccessFailure(receiver!, location, errorNode, Abstract_property_0_in_class_1_cannot_be_accessed_in_the_constructor, Checker_symbolToString(receiver, prop), Checker_symbolToString(receiver, parentSymbol));
       }
       return false as bool;
     }
@@ -8312,7 +8312,7 @@ export function Checker_checkPropertyAccessibilityAtLocation(receiver: GoPtr<Che
     const declaringClassDeclaration = GetClassLikeDeclarationOfSymbol(Checker_getParentOfSymbol(receiver, prop));
     if (!Checker_isNodeWithinClass(receiver, location, declaringClassDeclaration)) {
       if (errorNode !== undefined) {
-        Checker_error(receiver, errorNode, Property_0_is_private_and_only_accessible_within_class_1, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, Checker_getDeclaringClass(receiver, prop)));
+        reportMemberAccessFailure(receiver!, location, errorNode, Property_0_is_private_and_only_accessible_within_class_1, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, Checker_getDeclaringClass(receiver, prop)));
       }
       return false as bool;
     }
@@ -8342,7 +8342,7 @@ export function Checker_checkPropertyAccessibilityAtLocation(receiver: GoPtr<Che
         if (classType === undefined) {
           classType = containingType;
         }
-        Checker_error(receiver, errorNode, Property_0_is_protected_and_only_accessible_within_class_1_and_its_subclasses, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, classType));
+        reportMemberAccessFailure(receiver!, location, errorNode, Property_0_is_protected_and_only_accessible_within_class_1_and_its_subclasses, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, classType));
       }
       return false as bool;
     }
@@ -8360,11 +8360,20 @@ export function Checker_checkPropertyAccessibilityAtLocation(receiver: GoPtr<Che
   }
   if (effectiveContainingType === undefined || !Checker_hasBaseType(receiver, effectiveContainingType, enclosingClass)) {
     if (errorNode !== undefined && effectiveContainingType !== undefined) {
-      Checker_error(receiver, errorNode, Property_0_is_protected_and_only_accessible_through_an_instance_of_class_1_This_is_an_instance_of_class_2, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, enclosingClass), Checker_TypeToString(receiver, effectiveContainingType));
+      reportMemberAccessFailure(receiver!, location, errorNode, Property_0_is_protected_and_only_accessible_through_an_instance_of_class_1_This_is_an_instance_of_class_2, Checker_symbolToString(receiver, prop), Checker_TypeToString(receiver, enclosingClass), Checker_TypeToString(receiver, effectiveContainingType));
     }
     return false as bool;
   }
   return true as bool;
+}
+
+function reportMemberAccessFailure(checker: Checker, access: GoPtr<Node>, site: Node, message: GoPtr<Message>, ...args: string[]): void {
+  const original = Checker_addDiagnostic(checker, NewDiagnosticForNode(site, message, ...args));
+  if (original === undefined || access === undefined || !(IsPropertyAccessExpression(access) || IsElementAccessExpression(access))) return;
+  admitNativeChecker(checker, "work");
+  if (LinkStore_TryGet(checker.typeNodeLinks, access)?.declarationFailure !== undefined) return;
+  admitNativeChecker(checker, "retained");
+  LinkStore_Get(checker.typeNodeLinks, access)!.declarationFailure = original;
 }
 
 /**

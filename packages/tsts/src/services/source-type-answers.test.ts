@@ -18,6 +18,43 @@ import { Node_Arguments, Node_Expression, Node_Type, SourceFile_Text } from "../
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Diagnostic_End, Diagnostic_Pos, type Diagnostic } from "../internal/ast/diagnostic.js";
 
+for (const checkers of [1, 4]) test(`inaccessible members retain the issuing diagnostic as well as the recovery type with ${checkers} checkers`, () => {
+  const fileName = "/access/main.ts";
+  const text = `class Cell {
+    private hidden():boolean {return false;}
+    protected value:boolean=true;
+    read():boolean {this.hidden(); return this.value;}
+  }
+  function outside(cell:Cell):boolean {cell.hidden(); return cell.value;}
+  function filtered(cell:Cell):boolean {
+    // @ts-expect-error
+    return cell.value;
+  }`;
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/access", includeBundledLibraries: false,
+    files: { "/access/core.d.ts": testCoreDeclarations, [fileName]: text },
+    compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker, typeShape } = checked.getSourceFileQueries(file);
+  const accesses = findNodes(file, ast.children, ast.is.IsPropertyAccessExpression);
+  const originals = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(originals.map(row => row.code), [2341, 2445]);
+  assert.equal(accesses.length, 5);
+  for (const [index, node] of accesses.entries()) {
+    const expected = index === 2 || index === 3 ? originals[index - 2] : undefined;
+    const stop = { resource: "access" };
+    const refused = checker.acquireSourceType({ kind: "expression", node }, () => stop);
+    assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+    const result = checker.acquireSourceType({ kind: "expression", node }, () => null);
+    assert.ok(result.kind === "complete");
+    assert.equal(typeShape.isError(result.value.type), false);
+    assert.equal(result.value.causes.length, Number(expected !== undefined), `access ${index}`);
+    assert.equal(result.value.causes[0] === expected, true);
+    assert.equal(checker.getTypeAtLocation(node)?.causes[0] === expected, true);
+  }
+});
+
 test("heritage annotations retain their exact native base-check errors, not the fallback type", () => {
   const fileName = "/heritage/source.ts";
   const text = "class Good {}\nclass Valid extends Good {}\nclass Unresolved extends Missing {}\n" +
