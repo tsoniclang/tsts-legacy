@@ -1299,10 +1299,12 @@ test("type-shape tuple evidence retains exact authored parameter declarations", 
   );
 });
 
-test("type-shape substitution evidence exposes the exact compiler-owned base and constraint", () => {
+test("the inference barrier exposes its base and original operand, not a branch constraint", () => {
   const source = checkedQueries(`
     type NoInfer<T> = intrinsic;
     function choose<T>(value: T, fallback: NoInfer<T>): T { return value; }
+    function plain(value: NoInfer<number>): number { return value; }
+    namespace Local { type NoInfer<T> = T; export let shadow: NoInfer<number>; }
   `);
   const identifiers = findNodes(
     source.sourceFile,
@@ -1313,11 +1315,24 @@ test("type-shape substitution evidence exposes the exact compiler-owned base and
   assert.ok(fallback !== undefined);
 
   const substitution = source.checker.getTypeAtLocation(fallback)?.type;
+  assert.ok(substitution !== undefined);
   const components = source.typeShape.getSubstitutionComponents(substitution);
-  assert.ok(components !== undefined);
+  assert.ok(components?.kind === "no-infer");
   assert.equal(source.typeShape.typeToString(components.base), "T");
-  assert.equal(source.typeShape.typeToString(components.constraint), "unknown");
+  assert.equal("constraint" in components, false);
+  assert.equal(source.typeShape.getSubstitutionComponents({ ...substitution }), undefined);
   assert.equal(source.typeShape.getSubstitutionComponents(components.base), undefined);
+  const references = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsTypeReferenceNode)
+    .filter(node => source.ast.text(source.ast.as.AsTypeReferenceNode(node)?.TypeName) === "NoInfer");
+  assert.equal(references.length, 3);
+  for (const [index, reference] of references.entries()) {
+    assert.ok(reference !== undefined);
+    const actual = source.typeShape.getTypeFromTypeNode(reference)?.type;
+    assert.ok(actual !== undefined);
+    assert.equal(source.typeShape.isNoInferApplication(reference, actual), index < 2);
+    assert.equal(source.typeShape.isNoInferApplication(reference, { ...actual }), false);
+    assert.equal(source.typeShape.isNoInferApplication({ ...reference }, actual), false);
+  }
 });
 
 test("type-shape separates the real keyof target from the substituted branch parameter", () => {
@@ -1330,7 +1345,7 @@ test("type-shape separates the real keyof target from the substituted branch par
   assert.ok(keys !== undefined && indexed !== undefined);
   const target = typeShape.getKeyOfComponents(keys);
   const narrowed = typeShape.getSubstitutionComponents(indexed.indexType);
-  assert.ok(target !== undefined && narrowed !== undefined);
+  assert.ok(target !== undefined && narrowed?.kind === "constrained");
   assert.equal(target.target === indexed.objectType, true);
   assert.equal(target.indexFlags, IndexFlagsNone);
   assert.equal(narrowed.constraint === keys, true);
@@ -1352,7 +1367,7 @@ test("type-shape retains the owned template-literal constraint of a mapped tuple
   const indexed = typeShape.getIndexedAccessComponents(typeShape.getTypeFromTypeNode(access)?.type);
   assert.ok(indexed !== undefined);
   const selected = typeShape.getSubstitutionComponents(indexed.indexType);
-  assert.ok(selected !== undefined);
+  assert.ok(selected?.kind === "constrained");
   const operands = typeShape.getUnionOrIntersectionTypes(selected.constraint);
   const [number, numericText] = operands;
   assert.equal(operands.length, 2);

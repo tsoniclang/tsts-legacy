@@ -2,7 +2,7 @@ import type { GoPtr } from "../go/compat.js";
 import { readObjectPropertyInfo, readTypeIndexInfo, readTypePropertyInfo, readTypePropertyHeader } from "./type-members.js";
 import { readTypeIndexedAccessComponents, selectTypeIndexedAccess } from "./type-indexed-access.js";
 import type { TypeIndexedAccessComponents, TypeIndexedAccessSelection } from "./type-indexed-access.js";
-import { readTypeKeyOfComponents, readTypeSubstitutionComponents, readTypeTemplateLiteralComponents } from "./type-dependent-operands.js";
+import { isNoInferApplication, readTypeKeyOfComponents, readTypeSubstitutionComponents, readTypeTemplateLiteralComponents } from "./type-dependent-operands.js";
 import type { TypeKeyOfComponents, TypeSubstitutionComponents, TypeTemplateLiteralComponents } from "./type-dependent-operands.js";
 import { readCompletedRestTupleUnion, readCompletedTupleFormal, type CompletedRestTupleUnion, type CompletedTupleFormal } from "./signature-formal-evidence.js";
 import { readConditionalApplication, readDeferredTypeAliasApplication, readTypeAliasApplication, resolveTypeAliasApplication,
@@ -315,6 +315,7 @@ export interface TypeShapeQueries {
   readonly getInstantiatedBaseTypes: (type: GoPtr<Type>) => readonly Type[] | undefined;
   readonly getKeyOfComponents: (type: GoPtr<Type>) => TypeKeyOfComponents | undefined;
   readonly getSubstitutionComponents: (type: GoPtr<Type>) => TypeSubstitutionComponents | undefined;
+  readonly isNoInferApplication: (annotation: Node, selected: Type) => boolean;
   readonly getTemplateLiteralComponents: (type: GoPtr<Type>) => TypeTemplateLiteralComponents | undefined;
   readonly getTupleInfo: (type: GoPtr<Type>) => TypeTupleInfo | undefined;
   readonly getObjectPropertyInfo: (type: GoPtr<Type>, name: string) => TypePropertyInfo | null | undefined;
@@ -499,6 +500,8 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
       program, defaultOptions.sourceFile, type?.checker, defaultOptions.context ?? Background(),
       checker => readTypeSubstitutionComponents(checker, type),
     ),
+    isNoInferApplication: (annotation, selected) => withOwnedChecker(program, defaultOptions.sourceFile,
+      selected.checker, defaultOptions.context ?? Background(), checker => isNoInferApplication(checker, annotation, selected)) === true,
     getTemplateLiteralComponents: (type) => withOwnedChecker(
       program, defaultOptions.sourceFile, type?.checker, defaultOptions.context ?? Background(),
       checker => readTypeTemplateLiteralComponents(checker, type),
