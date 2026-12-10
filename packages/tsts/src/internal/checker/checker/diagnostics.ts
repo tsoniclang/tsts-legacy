@@ -49,7 +49,7 @@ import { IsInTypeQuery } from "../utilities.js";
 import { Checker_checkNotCanceled } from "../utilities.js";
 import type { CallState, Checker, IterationUse, TypeFacts, UnusedKind, WideningKind } from "./state.js";
 import { CheckModeNormal, createDiagnosticForNode, getAdjustedNodeForError, getErrorNodeForCallNode, getFirstDeclaration, isES2015OrLaterConstructorName, isES2015OrLaterIterable, isPrimitiveTypeName, isRestParameter, TypeFactsIsNull, TypeFactsIsUndefined, TypeFactsIsUndefinedOrNull, UnusedKindLocal, UnusedKindParameter, WideningKindNormal, WideningKindFunctionReturn, WideningKindGeneratorNext, WideningKindGeneratorYield, IterationTypeKindReturn, IterationTypeKindYield, IterationTypeKindNext } from "./state.js";
-import { Checker_error } from "./support.js";
+import { Checker_error, retainOccurrenceFailure } from "./support.js";
 import { Checker_getThisContainer, Checker_addImplementationSuccessElaboration } from "./support-queries.js";
 import { Checker_getCombinedNodeFlagsCached, Checker_errorAndMaybeSuggestAwait, Checker_checkSourceFile } from "./syntax-checking.js";
 import { Checker_getContextualSignatureForFunctionLikeDeclaration, Checker_getIterationTypeOfGeneratorFunctionReturnType, Checker_getMinTypeArgumentCount, Checker_getReturnTypeOfSignature, Checker_getSignaturesOfType, Checker_getSpreadArgumentIndex, Checker_getTypeArguments, Checker_hasCorrectTypeArgumentArity, Checker_isSignatureApplicable, Checker_checkTypeArguments, Checker_resolveUntypedCall } from "./signatures.js";
@@ -854,12 +854,17 @@ export function Checker_checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t
   return checked !== undefined && "code" in checked ? receiver!.errorType : checked;
 }
 
-export function checkInvocationCallee(receiver: GoPtr<Checker>, t: GoPtr<Type>, node: GoPtr<Node>): GoPtr<Type> | Diagnostic {
-  return checkNonNullTypeWithReporter(receiver, t, node, Checker_reportCannotInvokePossiblyNullOrUndefinedError);
+export function checkInvocationCallee(receiver: GoPtr<Checker>, t: GoPtr<Type>, call: Node): GoPtr<Type> | Diagnostic {
+  return checkNonNullTypeWithReporter(receiver, t, Node_Expression(call), Checker_reportCannotInvokePossiblyNullOrUndefinedError, call);
+}
+
+export function checkMemberReceiver(receiver: GoPtr<Checker>, t: GoPtr<Type>, access: Node): GoPtr<Type> {
+  const checked = checkNonNullTypeWithReporter(receiver, t, Node_Expression(access), Checker_reportObjectPossiblyNullOrUndefinedError, access);
+  return checked !== undefined && "code" in checked ? receiver!.errorType : checked;
 }
 
 function checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t: GoPtr<Type>, node: GoPtr<Node>,
-  reportError: (checker: GoPtr<Checker>, operand: GoPtr<Node>, facts: TypeFacts) => GoPtr<Diagnostic> | void): GoPtr<Type> | Diagnostic {
+  reportError: (checker: GoPtr<Checker>, operand: GoPtr<Node>, facts: TypeFacts) => GoPtr<Diagnostic> | void, operation?: Node): GoPtr<Type> | Diagnostic {
   const c = receiver!;
   if (c.strictNullChecks && (t!.flags & TypeFlagsUnknown) !== 0) {
     if (IsEntityNameExpression(node)) {
@@ -877,6 +882,7 @@ function checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t: GoPtr<Type>, 
     if ((nonNullable!.flags & (TypeFlagsNullable | TypeFlagsNever)) !== 0) {
       return cause ?? c.errorType;
     }
+    if (cause !== undefined) retainOccurrenceFailure(c, operation, cause);
     return nonNullable;
   }
   return t;
@@ -914,31 +920,29 @@ function checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t: GoPtr<Type>, 
  * 	}
  * }
  */
-export function Checker_reportObjectPossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): void {
+export function Checker_reportObjectPossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): GoPtr<Diagnostic> {
   let nodeText = "";
   if (IsEntityNameExpression(node)) {
     nodeText = entityNameToString(node);
   }
   if (node!.Kind === KindNullKeyword) {
-    Checker_error(receiver, node, The_value_0_cannot_be_used_here, "null");
-    return;
+    return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, The_value_0_cannot_be_used_here, "null"));
   }
   if (nodeText !== "" && nodeText.length < 100) {
     if (IsIdentifier(node) && nodeText === "undefined") {
-      Checker_error(receiver, node, The_value_0_cannot_be_used_here, "undefined");
-      return;
+      return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, The_value_0_cannot_be_used_here, "undefined"));
     }
-    Checker_error(receiver, node, IfElse((facts & TypeFactsIsUndefined) !== 0,
+    return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, IfElse((facts & TypeFactsIsUndefined) !== 0,
       IfElse((facts & TypeFactsIsNull) !== 0,
         X_0_is_possibly_null_or_undefined,
         X_0_is_possibly_undefined),
-      X_0_is_possibly_null), nodeText);
+      X_0_is_possibly_null), nodeText));
   } else {
-    Checker_error(receiver, node, IfElse((facts & TypeFactsIsUndefined) !== 0,
+    return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, IfElse((facts & TypeFactsIsUndefined) !== 0,
       IfElse((facts & TypeFactsIsNull) !== 0,
         Object_is_possibly_null_or_undefined,
         Object_is_possibly_undefined),
-      Object_is_possibly_null));
+      Object_is_possibly_null)));
   }
 }
 
@@ -1489,11 +1493,11 @@ export function Checker_getTypeArgumentArityError(receiver: GoPtr<Checker>, node
  * }
  */
 export function Checker_reportCannotInvokePossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): GoPtr<Diagnostic> {
-  return Checker_error(receiver, node, IfElse((facts & TypeFactsIsUndefined) !== 0,
+  return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, IfElse((facts & TypeFactsIsUndefined) !== 0,
     IfElse((facts & TypeFactsIsNull) !== 0,
       Cannot_invoke_an_object_which_is_possibly_null_or_undefined,
       Cannot_invoke_an_object_which_is_possibly_undefined),
-    Cannot_invoke_an_object_which_is_possibly_null));
+    Cannot_invoke_an_object_which_is_possibly_null)));
 }
 
 /**

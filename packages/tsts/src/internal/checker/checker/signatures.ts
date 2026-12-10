@@ -2966,7 +2966,7 @@ function Checker_resolveCallExpressionWithEvidence(
   } else {
     callChainFlags = SignatureFlagsNone;
   }
-  const checkedCallee = checkInvocationCallee(receiver, funcType, callee);
+  const checkedCallee = checkInvocationCallee(receiver, funcType, node!);
   const calleeFailed = checkedCallee !== undefined && "code" in checkedCallee;
   funcType = calleeFailed ? receiver!.errorType : checkedCallee;
   if (funcType === receiver!.silentNeverType) {

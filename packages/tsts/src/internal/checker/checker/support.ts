@@ -126,7 +126,8 @@ import {
 import type { Result } from "../../evaluator/evaluator.js";
 import { NewResult } from "../../evaluator/evaluator.js";
 import { Map } from "../../core/core.js";
-import { LinkStore_Get } from "../../core/linkstore.js";
+import { LinkStore_Get, LinkStore_TryGet } from "../../core/linkstore.js";
+import { admitNativeChecker } from "../resource-admission.js";
 import { RelationComparisonResultReportsUnmeasurable, RelationComparisonResultReportsUnreliable } from "../relater.js";
 import { Checker_checkTypeComparableTo, Checker_compareTypesAssignableWorker, Checker_isTypeComparableTo } from "../relater.js";
 import { Checker_isPostSuperFlowNode, Checker_markNodeAssignmentsWorker } from "../flow.js";
@@ -1297,6 +1298,16 @@ export function Checker_error(receiver: GoPtr<Checker>, location: GoPtr<Node>, m
   const diagnostic = NewDiagnosticForNode(location, message, ...args);
   Checker_addDiagnostic(receiver, diagnostic);
   return diagnostic;
+}
+
+export function retainOccurrenceFailure(checker: Checker, occurrence: GoPtr<Node>, original: GoPtr<Diagnostic>): void {
+  if (original !== undefined && occurrence !== undefined) {
+    admitNativeChecker(checker, "work");
+    if (LinkStore_TryGet(checker.typeNodeLinks, occurrence)?.declarationFailure === undefined) {
+      admitNativeChecker(checker, "retained");
+      LinkStore_Get(checker.typeNodeLinks, occurrence)!.declarationFailure = original;
+    }
+  }
 }
 
 /**

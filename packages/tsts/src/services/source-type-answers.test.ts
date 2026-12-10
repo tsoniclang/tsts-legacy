@@ -55,6 +55,54 @@ for (const checkers of [1, 4]) test(`inaccessible members retain the issuing dia
   }
 });
 
+for (const checkers of [1, 4]) test(`member and invocation diagnostics belong to the operation, not its operand, with ${checkers} checkers`, () => {
+  const fileName = "/recovered/main.ts";
+  const text = `interface Cell { readonly value:boolean }
+    function run(cell:Cell, other:Cell|undefined, fn:(()=>boolean)|undefined) {
+      cell.value;
+      cell.value = false;
+      cell["value"] = false;
+      other!.value;
+      other.value;
+      other["value"];
+      fn!();
+      fn();
+      // @ts-expect-error
+      fn();
+      if (other !== undefined) other.value;
+    }`;
+  const files = { "/recovered/core.d.ts": testCoreDeclarations, [fileName]: text,
+    "/recovered/second.ts": "export const second=true;", "/recovered/third.ts": "export const third=true;" };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/recovered", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker } = checked.getSourceFileQueries(file);
+  const operations = findNodes(file, ast.children, node => ast.is.IsPropertyAccessExpression(node)
+    || ast.is.IsElementAccessExpression(node) || ast.is.IsCallExpression(node));
+  const members = () => checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  const originals = members();
+  assert.deepEqual(originals.map(row => row.code), [2540, 2540, 18048, 18048, 2722]);
+  const expected = [undefined, originals[0], originals[1], undefined, originals[2], originals[3], undefined, originals[4], undefined, undefined];
+  assert.equal(operations.length, expected.length);
+  for (const [ordinal, operation] of operations.entries()) {
+    assert.ok(operation);
+    const stop = { refused: ordinal };
+    const blocked = checker.acquireSourceType({ kind: "expression", node: operation }, () => stop);
+    assert.equal(blocked.kind === "refused" && blocked.stop === stop, true);
+    const acquired = checker.acquireSourceType({ kind: "expression", node: operation }, () => null);
+    assert.ok(acquired.kind === "complete");
+    assert.equal(acquired.value.causes.length, Number(expected[ordinal] !== undefined), `operation ${ordinal}`);
+    assert.equal(acquired.value.causes[0] === expected[ordinal], true, `original at ${ordinal}`);
+    assert.equal(checker.getTypeAtLocation(Node_Expression(operation))?.causes.length, 0);
+    const warm = checker.getTypeAtLocation(operation);
+    assert.equal(warm?.type === acquired.value.type && warm.causes[0] === expected[ordinal], true);
+  }
+  const after = members();
+  assert.equal(after.length === originals.length && after.every((row, index) => row === originals[index]), true);
+});
+
 test("a failed fixed tuple index owns the original report, not the valid peer or the receiver", () => {
   const fileName = "/tuple/main.ts";
   const text = `function read(pair:readonly [boolean,boolean]) {
@@ -933,7 +981,13 @@ for (const checkers of [1, 4]) test(`an ordinary call on a failed callee keeps t
   assert.equal(typeShape.isError(suppressed.type) && suppressed.causes[0] === undefined, true);
   const after = members();
   assert.equal(after.length === before.length && after.every((member, index) => member === before[index]), true);
-  assert.equal(checker.getTypeAtLocation(nullable)?.causes[0], undefined);
+  const recovered = checker.getTypeAtLocation(nullable);
+  const cannotInvoke = before.find(row => row.code === 2722);
+  assert.ok(cannotInvoke);
+  assert.equal(recovered !== undefined && !typeShape.isError(recovered.type)
+    && recovered.causes.length === 1 && recovered.causes[0] === cannotInvoke, true);
+  assert.equal(checker.getResolvedCallInfo(nullable)?.kind, "applicable");
+  assert.equal(checker.getTypeAtLocation(Node_Expression(nullable))?.causes.length, 0);
   assert.equal(checker.getTypeAtLocation(rejected)?.causes[0], undefined);
   assert.equal(checker.getResolvedCallInfo(rejected)?.kind, "conditional-candidates");
   assert.equal(checker.getResolvedCallInfo(healthy)?.kind, "applicable");

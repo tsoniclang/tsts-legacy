@@ -21,7 +21,7 @@ import { GetNamespaceDeclarationNode, IsImportCall, IsImportOrExportSpecifier } 
 import { Named_imports_from_a_JSON_file_into_an_ECMAScript_module_are_not_allowed_when_module_is_set_to_0 } from "../../diagnostics/generated/messages.js";
 import { isShorthandAmbientModuleSymbol } from "../utilities.js";
 import { Checker_hasSignatures } from "./signatures.js";
-import { Checker_canHaveSyntheticDefault } from "./support.js";
+import { Checker_canHaveSyntheticDefault, retainOccurrenceFailure } from "./support.js";
 import { isESMFormatImportImportingCommonjsFormatFile } from "./state.js";
 import { Checker_cloneTypeAsModuleType, Checker_getSpreadType, Checker_getTypeWithSyntheticDefaultOnly, Checker_isValidSpreadType, Checker_mapTypeEx, Checker_removeType, mapNativeTypeMembers } from "./types.js";
 import type { Hasher } from "../../../go/github.com/zeebo/xxh3.js";
@@ -137,7 +137,7 @@ import { Checker_getDeclaringClass, Checker_isClassDerivedFromDeclaringClasses, 
 import { Checker_isAssignmentToReadonlyEntity, Checker_isReadonlyAssignmentDeclaration, Checker_isTypeAssignableToKind, Checker_checkInheritedPropertiesAreIdentical, Checker_areDeclarationFlagsIdentical } from "./relations.js";
 import { Checker_isCommonJSRequire, Checker_getThisContainer } from "./support-queries.js";
 import { Checker_getCannotFindNameDiagnosticForName, Checker_reportMergeSymbolError, Checker_isDeprecatedSymbol, Checker_addDeprecatedSuggestion, Checker_checkAndReportErrorForInvalidInitializer, Checker_checkAndReportErrorForMissingPrefix, Checker_checkAndReportErrorForExtendingInterface, Checker_checkAndReportErrorForUsingTypeAsNamespace, Checker_checkAndReportErrorForExportingPrimitiveType, Checker_checkAndReportErrorForUsingNamespaceAsTypeOrValue, Checker_checkAndReportErrorForUsingTypeAsValue, Checker_checkAndReportErrorForUsingValueAsType, Checker_addErrorOrSuggestion, Checker_addTypeOnlyDeclarationRelatedInfo, Checker_getDeprecatedSuggestionNode, Checker_reportDuplicateMemberErrors, Checker_IsDeprecatedDeclaration, Checker_isErrorType, Checker_getCannotResolveModuleNameErrorForSpecificModule, Checker_checkAndReportErrorForResolvingImportAliasToTypeOnlySymbol, Checker_reportErrorsFromWidening, Checker_issueMemberSpecificError } from "./diagnostics.js";
-import { Checker_reportCircularityError } from "./diagnostics.js";
+import { Checker_reportCircularityError, checkMemberReceiver } from "./diagnostics.js";
 import { Checker_symbolReferenced, Checker_errorOrSuggestion, Checker_errorSkippedOnNoEmit, Checker_symbolIsValue } from "./support.js";
 import { getFirstDeclaration, getExcludedSymbolFlags, createDiagnosticForNode, isImmediatelyUsedInInitializerOfBlockScopedVariable, isPropertyImmediatelyReferencedWithinDeclaration, getModuleSpecifierFromNode, isNotOverload, ReferenceHintExportImportEquals, ReferenceHintExportSpecifier, isExportOrExportExpression, findIndexInfo, isLateBindableAST, instantiateList, isConflictingPrivateProperty, CheckModeNormal, CheckModeRestBindingElement, IterationUseDestructuring, UnionReductionLiteral, UnionReductionSubtype, UnusedKindLocal, getTypeReferenceName, isThisless, isInstantiatedModule, getFirstNonAmbientClassOrFunctionDeclaration, DeclarationSpacesNone, DeclarationSpacesExportValue, DeclarationSpacesExportType, DeclarationSpacesExportNamespace, getSymbolPath, getAliasKey, getTypeListKey, isLocalTypeAlias, shouldMarkIdentifierAliasReferenced, ReferenceHintIdentifier, ReferenceHintProperty, compareTypesEqual, isPrototypeProperty, isLiteralType, hasTypeJsonImportAttribute, getVerbatimModuleSyntaxErrorMessage } from "./state.js";
 import { intrinsicTypeKinds, IntrinsicTypeKindUnknown } from "./state.js";
@@ -5494,7 +5494,7 @@ export function Checker_checkIndexedAccess(receiver: GoPtr<Checker>, node: GoPtr
   if ((node!.Flags & NodeFlagsOptionalChain) !== 0) {
     return Checker_checkElementAccessChain(receiver, node, checkMode, constructionOwner);
   }
-  const sourceReceiverType = Checker_checkNonNullExpression(receiver, Node_Expression(node), constructionOwner);
+  const sourceReceiverType = checkMemberReceiver(receiver, Checker_checkExpression(receiver, Node_Expression(node), constructionOwner), node!);
   const selected = selectedElementAccessCapture(receiver, node);
   const result = checkElementAccessExpressionWithEvidence(receiver, node, sourceReceiverType, checkMode, selected);
   if (selected !== undefined) {
@@ -5531,7 +5531,7 @@ function checkElementAccessChainWithEvidence(
 ): GoPtr<Type> {
   const exprType = Checker_checkExpression(receiver, Node_Expression(node), constructionOwner);
   const nonOptionalType = Checker_getOptionalExpressionType(receiver, exprType, Node_Expression(node));
-  const sourceReceiverType = Checker_checkNonNullType(receiver, nonOptionalType, Node_Expression(node));
+  const sourceReceiverType = checkMemberReceiver(receiver, nonOptionalType, node!);
   const selectedResult = checkElementAccessExpressionWithEvidence(receiver, node, sourceReceiverType, checkMode, selected);
   return Checker_propagateOptionalTypeMarker(receiver, selectedResult, node, nonOptionalType !== exprType);
 }
@@ -5653,7 +5653,7 @@ export function Checker_getResolvedSourceElementAccessInfo(
   if ((node.Flags & NodeFlagsOptionalChain) !== 0) {
     sourceResultType = checkElementAccessChainWithEvidence(receiver, node, CheckModeNormal, selected);
   } else {
-    const sourceReceiverType = Checker_checkNonNullExpression(receiver, Node_Expression(node));
+    const sourceReceiverType = checkMemberReceiver(receiver, Checker_checkExpression(receiver, Node_Expression(node)), node);
     sourceResultType = checkElementAccessExpressionWithEvidence(receiver, node, sourceReceiverType, CheckModeNormal, selected);
   }
   const receiverExpression = Node_Expression(node);
@@ -6892,7 +6892,7 @@ export function Checker_checkPropertyAccessExpression(receiver: GoPtr<Checker>, 
     return Checker_checkPropertyAccessChain(receiver, node, checkMode, constructionOwner);
   }
   const expr = Node_Expression(node);
-  const sourceReceiverType = Checker_checkNonNullExpression(receiver, expr, constructionOwner);
+  const sourceReceiverType = checkMemberReceiver(receiver, Checker_checkExpression(receiver, expr, constructionOwner), node!);
   const selected = selectedPropertyAccessCapture(receiver, node);
   const result = checkPropertyAccessExpressionOrQualifiedNameWithEvidence(
     receiver,
@@ -6923,7 +6923,7 @@ export function Checker_checkPropertyAccessExpression(receiver: GoPtr<Checker>, 
 export function Checker_checkPropertyAccessChain(receiver: GoPtr<Checker>, node: GoPtr<Node>, checkMode: CheckMode, constructionOwner?: LiteralConstructionOwner): GoPtr<Type> {
   const leftType = Checker_checkExpression(receiver, Node_Expression(node), constructionOwner);
   const nonOptionalType = Checker_getOptionalExpressionType(receiver, leftType, Node_Expression(node));
-  const sourceReceiverType = Checker_checkNonNullType(receiver, nonOptionalType, Node_Expression(node));
+  const sourceReceiverType = checkMemberReceiver(receiver, nonOptionalType, node!);
   const selected = selectedPropertyAccessCapture(receiver, node);
   const selectedResult = checkPropertyAccessExpressionOrQualifiedNameWithEvidence(
     receiver,
@@ -7020,7 +7020,7 @@ export function Checker_getResolvedSourcePropertyAccessInfo(
   if ((node.Flags & NodeFlagsOptionalChain) !== 0) {
     const leftType = Checker_checkExpression(receiver, Node_Expression(node));
     const nonOptionalType = Checker_getOptionalExpressionType(receiver, leftType, Node_Expression(node));
-    const sourceReceiverType = Checker_checkNonNullType(receiver, nonOptionalType, Node_Expression(node));
+    const sourceReceiverType = checkMemberReceiver(receiver, nonOptionalType, node);
     const selectedResult = checkPropertyAccessExpressionOrQualifiedNameWithEvidence(
       receiver,
       node,
@@ -7038,7 +7038,7 @@ export function Checker_getResolvedSourcePropertyAccessInfo(
       nonOptionalType !== leftType,
     );
   } else {
-    const sourceReceiverType = Checker_checkNonNullExpression(receiver, Node_Expression(node));
+    const sourceReceiverType = checkMemberReceiver(receiver, Checker_checkExpression(receiver, Node_Expression(node)), node);
     sourceResultType = checkPropertyAccessExpressionOrQualifiedNameWithEvidence(
       receiver,
       node,
@@ -8368,15 +8368,8 @@ export function Checker_checkPropertyAccessibilityAtLocation(receiver: GoPtr<Che
 }
 
 function reportMemberAccessFailure(checker: Checker, access: GoPtr<Node>, site: Node, message: GoPtr<Message>, ...args: string[]): void {
-  retainMemberAccessFailure(checker, access, Checker_addDiagnostic(checker, NewDiagnosticForNode(site, message, ...args)));
-}
-
-function retainMemberAccessFailure(checker: Checker, access: GoPtr<Node>, original: GoPtr<Diagnostic>): void {
-  if (original === undefined || access === undefined || !(IsPropertyAccessExpression(access) || IsElementAccessExpression(access))) return;
-  admitNativeChecker(checker, "work");
-  if (LinkStore_TryGet(checker.typeNodeLinks, access)?.declarationFailure !== undefined) return;
-  admitNativeChecker(checker, "retained");
-  LinkStore_Get(checker.typeNodeLinks, access)!.declarationFailure = original;
+  const original = Checker_addDiagnostic(checker, NewDiagnosticForNode(site, message, ...args));
+  if (access !== undefined && (IsPropertyAccessExpression(access) || IsElementAccessExpression(access))) retainOccurrenceFailure(checker, access, original);
 }
 
 /**
@@ -18385,7 +18378,7 @@ function reportIndexLookupFailure(receiver: GoPtr<Checker>, occurrence: Node, in
   diagnostic: GoPtr<Diagnostic>): void {
   const original = Checker_addDiagnostic(receiver, diagnostic);
   if (original === undefined || fullIndex !== index || IsTypeAny(index)) return;
-  if (IsElementAccessExpression(occurrence)) retainMemberAccessFailure(receiver!, occurrence, original);
+  if (IsElementAccessExpression(occurrence)) retainOccurrenceFailure(receiver!, occurrence, original);
   else if (IsIndexedAccessTypeNode(occurrence)) {
     const links = LinkStore_Get(receiver!.typeNodeLinks, occurrence)!;
     if (links.resolvedType === undefined) links.resolutionFailure = original;
