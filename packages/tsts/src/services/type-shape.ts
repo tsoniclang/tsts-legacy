@@ -154,6 +154,7 @@ export interface TypeConditionalComponents {
 }
 
 export interface TypeMappedPropertyInfo {
+  readonly valueSource?: Node;
   readonly keyType: GoPtr<Type>;
   readonly syntheticOrigin: GoPtr<Symbol>;
   readonly declaration: GoPtr<Node>;

@@ -76,7 +76,7 @@ import { InternalSymbolNameComputed, InternalSymbolNameAssignmentDeclaration, In
 import { Memoize, IfElse, Find, Filter, Map, Some, Every, GetSpellingSuggestion, ConcatenateSeq, FindLast, LastOrNil, OrElse, CountWhere, AppendIfUnique, FirstOrNil } from "../../core/core.js";
 import type { LinkStore } from "../../core/linkstore.js";
 import { LinkStore_Get, LinkStore_TryGet } from "../../core/linkstore.js";
-import { completedRequiredPropertyAnnotation, DeclaredIndexReadSource, directTypeSource, retainFailedPropertySource, retainFailedReceiverSource } from "./source-type-answers.js";
+import { completedRequiredPropertyAnnotation, DeclaredIndexReadSource, directPropertyAnnotation, directTypeSource, retainFailedPropertySource, retainFailedReceiverSource } from "./source-type-answers.js";
 import type { IndexedTypeReadSource } from "../types.js";
 import { Node_TypeArgumentList } from "../../ast/ast.js";
 import { IsNonLocalAlias, GetSourceFileOfNode, GetFirstIdentifier, GetNodeId, NodeKindIs, FindAncestor, FindAncestorOrQuit, FindAncestorFalse, FindAncestorTrue, FindAncestorQuit, ToFindAncestorResult, GetNameOfDeclaration, GetContainingClass, GetContainingFunction, IsAmbientModule, IsGlobalScopeAugmentation, IsExternalModuleAugmentation, IsStatic, IsClassLike, IsClassOrInterfaceLike, IsParameterPropertyDeclaration, IsFunctionLike, GetImmediatelyInvokedFunctionExpression, IsExternalOrCommonJSModule, IsBlockOrCatchScoped, HasStaticModifier, IsAliasSymbolDeclaration, HasAccessorModifier, IsQuestionToken, IsPrivateIdentifierClassElementDeclaration, IsFunctionLikeDeclaration, NodeIsMissing, NodeIsSynthesized, GetRootDeclaration, IsValidTypeOnlyAliasUseSite, IsTypeOnlyImportDeclaration, IsTypeOnlyImportOrExportDeclaration, GetEnclosingBlockScopeContainer, IsAccessor, FindAncestorKind, IsEntityName, IsEntityNameExpression, GetHostSignatureFromJSDoc, HasSyntacticModifier, HasModifier, NodeIsPresent, GetDeclarationOfKind, IsBindingPattern, IsVariableDeclarationInitializedToRequire, IsVariableLike, IsTypeDeclaration, GetExternalModuleName, GetImportAttributes, IsExclusivelyTypeOnlyImportOrExport, IsGlobalSourceFile, GetDeclarationContainer, GetAssignmentDeclarationKind, JSDeclarationKindModuleExports, JSDeclarationKindExportsProperty, FindConstructorDeclaration, GetFirstConstructorWithBody, HasAbstractModifier, IsThisInTypeQuery, SkipParentheses, GetSymbolId, GetModuleInstanceState, ModuleInstanceStateNonInstantiated, ModuleInstanceStateInstantiated, NewHasFileName, IsEnumConst, IsComputedNonLiteralName, GetTextOfPropertyName, IsInfinityOrNaNString, HasDynamicName, HasContextSensitiveParameters, IsAssignmentTarget, IsStringLiteralLike, GetReparsedNodeForNode, GetPropertyNameForPropertyNameNode, IsThisIdentifier, IsPartOfTypeQuery, IsPartOfTypeNode, IsPropertyName, CanHaveSymbol, IsExpression, IsExpressionNode, IsAssertionExpression, IsThisParameter, IsInJSFile, IsOptionalChain, IsNodeDescendantOf, GetSourceFileOfModule, IsJsonSourceFile, ModuleExportNameIsDefault, IsRightSideOfQualifiedNameOrPropertyAccess, GetExternalModuleImportEqualsDeclarationExpression, IsExternalModuleImportEqualsDeclaration, IsDeclarationNameOrImportPropertyName, IsLiteralComputedPropertyDeclarationName, IsLiteralImportTypeNode, IsBindableObjectDefinePropertyCall, IsJsxTagName, IsInExpressionContext, IsExpressionWithTypeArgumentsInClassExtendsClause, IsJSDocNameReferenceContext, GetNodeAtPosition, IsForInOrOfStatement, IsLeftHandSideExpression, IsTypeReferenceType, IsDeclarationName, IsAccessExpression, HasAmbientModifier, IsClassElement, IsCatchClauseVariableDeclarationOrBindingElement, IsObjectLiteralOrClassExpressionMethodOrAccessor, IsPlainJSFile, IsImportOrImportEqualsDeclaration, IsInternalModuleImportEqualsDeclaration, IsJsxOpeningLikeElement, GetCombinedNodeFlags, IsCallOrNewExpression } from "../../ast/utilities.js";
@@ -14813,7 +14813,21 @@ export function Checker_getTypeOfMappedSymbol(receiver: GoPtr<Checker>, symbol_:
     const templateType = Checker_getTemplateTypeFromMappedType(receiver, OrElse(mappedTarget, mappedType));
     const mappedLinks = LinkStore_Get(receiver!.mappedSymbolLinks, symbol_) as GoPtr<MappedSymbolLinks>;
     const mapper = appendTypeMapping(Type_AsMappedType(mappedType)!.__tsgoEmbedded0!.mapper, Checker_getTypeParameterFromMappedType(receiver, mappedType), mappedLinks!.keyType);
-    let propType = Checker_instantiateType(receiver, templateType, mapper);
+    let indexed = templateType;
+    if (templateType !== undefined && (templateType.flags & TypeFlagsUnion) !== 0) {
+      const arms = Type_Types(templateType);
+      if (arms.length === 2) {
+        const [left, right] = arms;
+        if (left !== undefined && (left.flags & TypeFlagsUndefined) !== 0) indexed = right;
+        else if (right !== undefined && (right.flags & TypeFlagsUndefined) !== 0) indexed = left;
+      }
+    }
+    let source: MappedIndexedSource | undefined;
+    if (indexed !== undefined && (indexed.flags & TypeFlagsIndexedAccess) !== 0) {
+      admitNativeChecker(receiver, "retained");
+      source = { template: indexed, receiver: undefined, index: undefined, value: undefined };
+    }
+    let propType = Checker_instantiateTypeWithAliasAndCapture(receiver, templateType, mapper, undefined, undefined, source);
     if (receiver!.strictNullChecks && (symbol_!.Flags & SymbolFlagsOptional) !== 0 && !Checker_maybeTypeOfKind(receiver, propType, (TypeFlagsUndefined | TypeFlagsVoid) as TypeFlags)) {
       propType = Checker_getOptionalType(receiver, propType, true);
     } else if ((symbol_!.CheckFlags & CheckFlagsStripOptional) !== 0) {
@@ -14821,6 +14835,10 @@ export function Checker_getTypeOfMappedSymbol(receiver: GoPtr<Checker>, symbol_:
     }
     if (Checker_popTypeResolution(receiver)) {
       if (links!.resolvedType === undefined) {
+        if (source?.value !== undefined && "Kind" in source.value && propType !== undefined && propType !== receiver!.errorType) {
+          admitNativeChecker(receiver, "retained");
+          links!.mappedValueSource = source.value;
+        }
         links!.resolvedType = propType;
       }
     } else {
@@ -15950,7 +15968,7 @@ export function Checker_instantiateTypeWithAlias(receiver: GoPtr<Checker>, t: Go
   return Checker_instantiateTypeWithAliasAndCapture(receiver, t, m, alias, undefined);
 }
 
-export function Checker_instantiateTypeWithAliasAndCapture(receiver: GoPtr<Checker>, t: GoPtr<Type>, m: GoPtr<TypeMapper>, alias: GoPtr<TypeAlias>, capture: ExtensionConditionalCapture | undefined): GoPtr<Type> {
+export function Checker_instantiateTypeWithAliasAndCapture(receiver: GoPtr<Checker>, t: GoPtr<Type>, m: GoPtr<TypeMapper>, alias: GoPtr<TypeAlias>, capture: ExtensionConditionalCapture | undefined, indexedSource?: MappedIndexedSource): GoPtr<Type> {
   admitNativeChecker(receiver, "work");
   if (
     t === undefined ||
@@ -15990,8 +16008,8 @@ export function Checker_instantiateTypeWithAliasAndCapture(receiver: GoPtr<Check
   receiver!.TotalInstantiationCount++;
   receiver!.instantiationCount++;
   receiver!.instantiationDepth++;
-  const result = capture === undefined ? Checker_instantiateTypeWorker(receiver, t, m, alias)
-    : Checker_instantiateTypeWorkerWithCapture(receiver, t, m, alias, capture);
+  const result = capture === undefined && indexedSource === undefined ? Checker_instantiateTypeWorker(receiver, t, m, alias)
+    : Checker_instantiateTypeWorkerWithCapture(receiver, t, m, alias, capture, indexedSource);
   if (index === -1) {
     Checker_popActiveMapper(receiver);
   } else if (capture === undefined) {
@@ -17964,13 +17982,15 @@ export function Checker_getIndexedAccessTypeEx(receiver: GoPtr<Checker>, objectT
   return indexedAccessTypeEx(receiver, objectType, indexType, accessFlags, accessNode, alias);
 }
 
+export type MappedIndexedSource = IndexedTypeSourceOutput & { readonly template: Type };
+
 type IndexedTypeSourceOutput = {
   readonly receiver: GoPtr<Type>;
   readonly index: GoPtr<Type>;
   value: GoPtr<Node> | IndexedTypeReadSource;
 };
 
-function indexedAccessTypeEx(receiver: GoPtr<Checker>, objectType: GoPtr<Type>, indexType: GoPtr<Type>, accessFlags: AccessFlags,
+export function indexedAccessTypeEx(receiver: GoPtr<Checker>, objectType: GoPtr<Type>, indexType: GoPtr<Type>, accessFlags: AccessFlags,
   accessNode: GoPtr<Node>, alias: GoPtr<TypeAlias>, source?: IndexedTypeSourceOutput): GoPtr<Type> {
   const result = getIndexedAccessTypeOrUndefinedWithEvidence(receiver, objectType, indexType, accessFlags, accessNode, alias, undefined, source);
   if (result === undefined) {
@@ -18461,7 +18481,8 @@ function getPropertyTypeForIndexTypeObserved(
       if (accessNode !== undefined && IsIndexedAccessTypeNode(accessNode) && receiver!.containsMissingType(propType)) {
         return Checker_getUnionType(receiver, [propType, receiver!.undefinedType]);
       }
-      if (source !== undefined && propType !== undefined) source.value = completedRequiredPropertyAnnotation(receiver!, prop, propType);
+      if (source !== undefined && propType !== undefined) source.value = accessNode === undefined
+        ? directPropertyAnnotation(receiver!, prop, propType) : completedRequiredPropertyAnnotation(receiver!, prop, propType);
       return propType;
     }
     if (everyType(objectType, isTupleType) && isNumericLiteralName(propName)) {

@@ -3,6 +3,40 @@ import { test } from "node:test";
 import { createCompilerSessionFromFiles } from "../index.js";
 import { findNodes, testCoreDeclarations, testNoLibCompilerOptions } from "../extensions/source-provider-test-support.js";
 
+test("a mapped indexed value comes from the selected value property, not the source of its key", () => {
+  const checked = createCompilerSessionFromFiles({ currentDirectory: "/src", files: {
+    "/src/core.d.ts": testCoreDeclarations,
+    "/src/index.ts": `
+      interface Left { id:number }
+      interface Right { id:number }
+      type Copy<T> = { [P in keyof T]:T[P] };
+      type Original = Copy<Left>;
+      type Peer = { [P in keyof Left]:Right[P] };
+      type Maybe = { [P in keyof Left]?:Left[P] };
+      type Constant = { [P in keyof Left]:number };
+      declare const original:Original, peer:Peer, constant:Constant, maybe:Maybe;
+      original.id; peer.id; constant.id; maybe.id;
+    `,
+  }, compilerOptions: { ...testNoLibCompilerOptions, strict:true } }).checkSource();
+  assert.equal(checked.diagnostics.length, 0);
+  const file = checked.getSourceFile("/src/index.ts");
+  assert.ok(file);
+  const { ast, typeShape } = checked.getSourceFileQueries(file);
+  const statements = ast.statements(file);
+  const [left, right] = statements.filter(ast.is.IsInterfaceDeclaration);
+  const annotations = [left, right].map(node => ast.typeNode(ast.members(node)[0]));
+  assert.ok(annotations[0] && annotations[1] && annotations[0] !== annotations[1]);
+  for (const [name, expected] of [["Original", annotations[0]], ["Peer", annotations[1]], ["Maybe", annotations[0]], ["Constant", undefined]] as const) {
+    const alias = statements.find(node => ast.text(ast.name(node)) === name);
+    const type = typeShape.getTypeFromTypeNode(ast.typeNode(alias))?.type;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const member = typeShape.getObjectPropertyInfo(type, "id");
+      assert.ok(member?.mapped);
+      assert.equal(member.mapped.valueSource === expected, true, name);
+    }
+  }
+});
+
 test("a mapped rest tuple union retains the authored alternatives of its exact original formal", () => {
   const open = () => {
     const checked = createCompilerSessionFromFiles({ currentDirectory: "/src", files: {
