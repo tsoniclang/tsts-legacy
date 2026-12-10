@@ -55,6 +55,37 @@ for (const checkers of [1, 4]) test(`inaccessible members retain the issuing dia
   }
 });
 
+test("a failed fixed tuple index owns the original report, not the valid peer or the receiver", () => {
+  const fileName = "/tuple/main.ts";
+  const text = `function read(pair:readonly [boolean,boolean]) {
+    pair[0]=true;
+    pair[1];
+    pair[2];
+    // @ts-expect-error
+    pair[2];
+  }`;
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/tuple", includeBundledLibraries: false,
+    files: { "/tuple/core.d.ts": testCoreDeclarations, [fileName]: text }, compilerOptions: { ...testNoLibCompilerOptions, strict: true } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker } = checked.getSourceFileQueries(file);
+  const originals = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(originals.map(row => row.code), [2540, 2493]);
+  const nodes = findNodes(file, ast.children, ast.is.IsElementAccessExpression);
+  assert.equal(nodes.length, 4);
+  for (const [index, node] of nodes.entries()) {
+    const expected = index === 0 ? originals[0] : index === 2 ? originals[1] : undefined;
+    const read = checker.acquireSourceType({ kind: "expression", node }, () => null);
+    assert.ok(read.kind === "complete");
+    assert.equal(read.value.causes.length, Number(expected !== undefined));
+    assert.equal(read.value.causes[0] === expected, true);
+    const receiver = Node_Expression(node);
+    assert.ok(receiver);
+    assert.equal(checker.getTypeAtLocation(receiver)?.causes.length, 0);
+  }
+});
+
 test("heritage annotations retain their exact native base-check errors, not the fallback type", () => {
   const fileName = "/heritage/source.ts";
   const text = "class Good {}\nclass Valid extends Good {}\nclass Unresolved extends Missing {}\n" +
