@@ -1,4 +1,4 @@
-import { requireApplicableCallInfo } from "./type-checker-test-support.js";
+import { objectElement, requireApplicableCallInfo } from "./type-checker-test-support.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Background } from "../go/context.js";
@@ -249,7 +249,7 @@ for (const contextualType of ["unknown", "object", "{}"] as const) {
     const properties = findNodesByKind(index, KindPropertyAssignment);
     assert.equal(properties.length, 2, "outer and nested properties are actual checked occurrences");
     for (const [position, property] of properties.entries()) {
-      const info = queries.getResolvedObjectLiteralElementInfo(property);
+      const info = objectElement(queries, property);
       assert.equal(info !== undefined, true, `property ${position} retains its source evidence`);
       assert.equal(info?.element === property, true, `property ${position} keeps original node identity`);
       assert.equal(info?.sourceElementSymbol !== undefined, true, `property ${position} has its actual source symbol`);
@@ -259,17 +259,17 @@ for (const contextualType of ["unknown", "object", "{}"] as const) {
       assert.equal(info?.sourceSelectedDeclarations.length, 1, `property ${position} has one exact selected declaration`);
       assert.equal(info?.sourceSelectedType === queries.getTypeOfSymbol(info?.sourceElementSymbol), true,
         `property ${position} keeps its selected source symbol type`);
-      assert.equal(queries.getResolvedObjectLiteralElementInfo(property) === info, true,
+      assert.equal(objectElement(queries, property) === info, true,
         `property ${position} retains its one immutable query result`);
       assert.equal(Object.isFrozen(info), true, `property ${position} evidence is immutable`);
     }
-    assert.equal(properties[0] !== undefined && queries.getResolvedObjectLiteralElementInfo(properties[0])?.contextualType !== undefined,
+    assert.equal(properties[0] !== undefined && objectElement(queries, properties[0])?.contextualType !== undefined,
       true, "the outer contextual type remains present without inventing a contextual property");
   });
 }
 
 test("resolved object-literal elements retain exact contextual member identity", () => {
-  const { program, index } = createProgram(`
+  const source = `
     interface Counter {
       value: number;
       label: string;
@@ -285,7 +285,8 @@ test("resolved object-literal elements retain exact contextual member identity",
     const inferred = {
       ping() { return 1; },
     };
-  `);
+  `;
+  const { program, index } = createProgram(source);
   assertCleanSemanticDiagnostics(program, index);
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const methodSignature = findFirstNodeByKind(index, KindMethodSignature);
@@ -296,7 +297,16 @@ test("resolved object-literal elements retain exact contextual member identity",
   const contextualMethod = methods[0];
   const inferredMethod = methods[1];
 
-  const methodInfo = queries.getResolvedObjectLiteralElementInfo(contextualMethod);
+  const stop = {};
+  for (const cost of ["work", "retained"] as const) {
+    const cold = createProgram(source);
+    assertCleanSemanticDiagnostics(cold.program, cold.index);
+    const reader = createTypeCheckerQueries(cold.program, { sourceFile: cold.index });
+    const method = findFirstNodeByKind(cold.index, KindMethodDeclaration);
+    const attempt = reader.acquireResolvedObjectLiteralElement(method, step => step === cost ? stop : null);
+    assert.equal(attempt.kind === "refused" && attempt.stop === stop, true);
+  }
+  const methodInfo = objectElement(queries, contextualMethod);
   assert.equal(methodInfo?.elementKind, "method");
   assert.ok(methodInfo?.element === contextualMethod);
   assert.ok(methodInfo?.sourceSelectedDeclaration === methodSignature);
@@ -304,27 +314,29 @@ test("resolved object-literal elements retain exact contextual member identity",
   assert.ok(methodInfo?.sourceElementSymbol !== methodInfo?.sourceSelectedSymbol);
   assert.equal(queries.typeToString(methodInfo?.contextualType), "Counter");
   assert.equal(queries.typeToString(methodInfo?.sourceSelectedType), "(delta: number) => number");
+  const warm = queries.acquireResolvedObjectLiteralElement(contextualMethod, () => stop);
+  assert.equal(warm.kind === "refused" && warm.stop === stop, true);
   assert.ok(
-    queries.getResolvedObjectLiteralElementInfo(contextualMethod) === methodInfo,
+    objectElement(queries, contextualMethod) === methodInfo,
     "Repeated object-literal element queries must retain one immutable evidence object.",
   );
 
-  const shorthandInfo = queries.getResolvedObjectLiteralElementInfo(shorthand);
+  const shorthandInfo = objectElement(queries, shorthand);
   assert.equal(shorthandInfo?.elementKind, "shorthand");
   assert.ok(shorthandInfo?.sourceSelectedDeclaration === propertySignatures[0]);
   assert.equal(queries.typeToString(shorthandInfo?.sourceSelectedType), "number");
 
-  const assignmentInfo = queries.getResolvedObjectLiteralElementInfo(assignment);
+  const assignmentInfo = objectElement(queries, assignment);
   assert.equal(assignmentInfo?.elementKind, "property");
   assert.ok(assignmentInfo?.sourceSelectedDeclaration === propertySignatures[1]);
   assert.equal(queries.typeToString(assignmentInfo?.sourceSelectedType), "string");
 
-  const inferredInfo = queries.getResolvedObjectLiteralElementInfo(inferredMethod);
+  const inferredInfo = objectElement(queries, inferredMethod);
   assert.equal(inferredInfo?.elementKind, "method");
   assert.equal(inferredInfo?.contextualType, undefined);
   assert.ok(inferredInfo?.sourceSelectedDeclaration === inferredMethod);
   assert.equal(queries.typeToString(inferredInfo?.sourceSelectedType), "() => number");
-  assert.equal(queries.getResolvedObjectLiteralElementInfo(methodSignature), undefined);
+  assert.equal(objectElement(queries, methodSignature), undefined);
 });
 
 test("object-literal member evidence distinguishes same-spelled contextual contracts", () => {
@@ -345,9 +357,9 @@ test("object-literal member evidence distinguishes same-spelled contextual contr
   assert.equal(signatures.length, 2);
   assert.equal(methods.length, 3);
 
-  const numeric = queries.getResolvedObjectLiteralElementInfo(methods[0]);
-  const string = queries.getResolvedObjectLiteralElementInfo(methods[1]);
-  const indexed = queries.getResolvedObjectLiteralElementInfo(methods[2]);
+  const numeric = objectElement(queries, methods[0]);
+  const string = objectElement(queries, methods[1]);
+  const indexed = objectElement(queries, methods[2]);
   assert.ok(numeric?.sourceSelectedDeclaration === signatures[0]);
   assert.ok(string?.sourceSelectedDeclaration === signatures[1]);
   assert.ok(numeric?.sourceSelectedSymbol !== string?.sourceSelectedSymbol);

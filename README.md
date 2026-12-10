@@ -31,10 +31,10 @@ const selected = checked.checker.getResolvedCallInfo(call);
 ```
 
 Contextually checked object-literal members use the same atomic boundary. For
-example, given `const value: Counter = { next() { return 1; } }`, a target asks
-`getResolvedObjectLiteralElementInfo(nextMethod)` and receives the exact
+example, given `const value: Counter = { next() { return 1; } }`, the Host calls
+`acquireResolvedObjectLiteralElement(nextMethod, admit)`. A completed read supplies the exact
 contextual `Counter.next` symbol, declaration, and instantiated callable type.
-The target does not join the authored method to `Counter.next` by spelling.
+The target does not join the authored method to `Counter.next` by spelling. A refused read returns the original stop.
 
 `CheckedSourceProgram` owns the one shared AST, checker-query, type-shape, and
 source-fact capabilities. Targets do not construct query facades or select a

@@ -1,4 +1,4 @@
-import { elementAccess, propertyAccess } from "./type-checker-test-support.js";
+import { objectElement, elementAccess, propertyAccess } from "./type-checker-test-support.js";
 import { propertyRows, requireApplicableCallInfo } from "./type-checker-test-support.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -252,7 +252,7 @@ test("object element evidence selects completed canonical symbols by exact decla
   const queries = createTypeCheckerQueries(program, { sourceFile: index });
   const properties = findNodesByKind(index, KindPropertyAssignment);
   assert.equal(properties.length, 3, "ordinary, contextual negative zero and inferred negative zero");
-  const infos = properties.map(property => queries.getResolvedObjectLiteralElementInfo(property));
+  const infos = properties.map(property => objectElement(queries, property));
   for (const [position, property] of properties.entries()) {
     const info = infos[position];
     assert.equal(info !== undefined, true, `element ${position} has exact completed evidence`);
@@ -260,7 +260,7 @@ test("object element evidence selects completed canonical symbols by exact decla
     assert.equal(queries.getSymbolDeclarations(info?.sourceElementSymbol).includes(property), true,
       `element ${position} belongs to that exact completed source property`);
     assert.equal(queries.typeToString(info?.sourceSelectedType), "number", `element ${position} keeps the checked property type`);
-    assert.equal(queries.getResolvedObjectLiteralElementInfo(property) === info, true,
+    assert.equal(objectElement(queries, property) === info, true,
       `element ${position} is memoized by exact identity`);
     assert.equal(Object.isFrozen(info), true, `element ${position} publishes immutable evidence`);
   }
@@ -285,14 +285,14 @@ test("canonical object element symbols preserve generic, mapped, union and index
   assert.equal(properties.length, 4, "generic, mapped and both discriminated-union members");
   const expected = ["T", "number", '"number"', "number"];
   for (const [position, property] of properties.entries()) {
-    const info = queries.getResolvedObjectLiteralElementInfo(property);
+    const info = objectElement(queries, property);
     assert.equal(info !== undefined, true, `context ${position} retains exact evidence`);
     assert.equal(queries.typeToString(info?.sourceSelectedType), expected[position], `context ${position} keeps the checker-selected type`);
     assert.equal(queries.getSymbolDeclarations(info?.sourceElementSymbol).includes(property), true,
       `context ${position} keeps exact source declaration membership`);
   }
   const method = findNodesByKind(index, KindMethodDeclaration)[0];
-  const info = queries.getResolvedObjectLiteralElementInfo(method);
+  const info = objectElement(queries, method);
   assert.equal(info !== undefined, true, "an indexed callback has evidence without a named contextual property");
   assert.equal(info?.sourceSelectedSymbol === undefined, true, "the contextual index is not a fabricated named symbol");
   assert.equal(info?.sourceSelectedDeclarations.length, 0, "the contextual index has no named declarations");
