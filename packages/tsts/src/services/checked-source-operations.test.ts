@@ -1394,6 +1394,8 @@ test("type-shape signature evidence expands inferred tuple-rest parameters exact
     interface Receiver { value: number }
     type Bound = (this: Receiver, delta: number) => number;
     declare const detached: OmitThisParameter<Bound>;
+    type Generic<T> = (this: Receiver, value: T) => T;
+    declare const applied: OmitThisParameter<Generic<string>>;
   `);
   const identifiers = findNodes(
     source.sourceFile,
@@ -1412,12 +1414,22 @@ test("type-shape signature evidence expands inferred tuple-rest parameters exact
     type: source.typeShape.typeToString(parameter.type),
     parameterKind: parameter.parameterKind,
     declarationName: source.ast.text(source.ast.name(parameter.declaration)),
+    originalTypeSource: parameter.typeSource !== undefined && parameter.typeSource === source.ast.typeNode(parameter.declaration),
   })), [{
     sourceName: "args",
     type: "number",
     parameterKind: "required",
     declarationName: "delta",
+    originalTypeSource: true,
   }]);
+  const applied = identifiers.find((node) => source.ast.text(node) === "applied");
+  assert.ok(applied !== undefined);
+  const [signature] = source.typeShape.getCallSignatures(source.checker.getTypeAtLocation(applied)?.type);
+  const [slot] = source.typeShape.getSignatureParameterInfos(signature);
+  assert.ok(slot !== undefined);
+  assert.equal(source.typeShape.typeToString(slot.type), "string");
+  assert.equal(source.ast.text(source.ast.name(slot.declaration)), "value");
+  assert.equal(slot.typeSource, undefined);
 });
 
 test("type-shape signature evidence preserves unexpanded array-rest ownership", () => {
