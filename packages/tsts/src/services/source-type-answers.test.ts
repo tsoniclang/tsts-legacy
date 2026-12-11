@@ -1025,6 +1025,52 @@ for (const checkers of [1, 4]) test(`an ordinary call on a failed callee keeps t
   assert.equal(checker.getResolvedCallInfo(healthy)?.kind, "applicable");
 });
 
+for (const checkers of [1, 4]) test(`a failed construction retains its own checker error on ${checkers} checkers`, () => {
+  const files = { "/answers/core.d.ts": testCoreDeclarations + "\ninterface Promise<T> { readonly item:T; }",
+    "/answers/main.ts": `abstract class AbstractBox {} class Hidden { private constructor() {} }
+      class Box { constructor(flag:boolean) {} }
+      export function check(flag:boolean) {
+        new Promise<void>(); new Missing(); new flag(); new AbstractBox(); new Hidden();
+        new Box(1); new Box(true);
+        // @ts-expect-error
+        new flag();
+      }`,
+    "/answers/other.ts": "export const other=true;", "/answers/third.ts": "export const third=true;" };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/answers", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile("/answers/main.ts");
+  assert.ok(file);
+  const { ast, checker, typeShape } = checked.getSourceFileQueries(file);
+  const constructions = findNodes(file, ast.children, ast.is.IsNewExpression);
+  const members = () => session.getDiagnostics("all").flatMap(root => {
+    assert.ok(root);
+    return getDiagnosticRunMembers(root);
+  });
+  const before = members();
+  assert.equal(constructions.length, 8);
+  for (const [position, code] of [2585, 2304, 2351, 2511, 2673].entries()) {
+    const node = constructions[position];
+    const original = before.find(row => row.code === code);
+    assert.ok(node && original);
+    const request = { kind: "expression", node } as const;
+    const answer = checker.acquireSourceType(request, () => null);
+    if (answer.kind !== "complete") assert.fail(`Expected the original TS${code}`);
+    assert.equal(typeShape.isError(answer.value.type), true, `TS${code}`);
+    assert.equal(answer.value.causes.length === 1 && answer.value.causes[0] === original, true, `TS${code}`);
+    assert.equal(checker.acquireResolvedCall(node, () => null).kind, "unavailable");
+    const stop = { kind: "test-stop" };
+    const refused = checker.acquireSourceType(request, () => stop);
+    assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+    assert.equal(checker.getTypeAtLocation(node)?.causes[0] === original, true);
+  }
+  assert.equal(checker.getResolvedCallInfo(constructions[5])?.kind, "conditional-candidates");
+  assert.equal(checker.getResolvedCallInfo(constructions[6])?.kind, "applicable");
+  assert.equal(checker.getTypeAtLocation(constructions[7])?.causes.length, 0);
+  const after = members();
+  assert.equal(after.length === before.length && after.every((row, position) => row === before[position]), true);
+});
+
 for (const checkers of [1, 4]) test(`a rejected callee type retains its own call diagnostic on ${checkers} checkers`, () => {
   const files = { "/answers/core.d.ts": testCoreDeclarations,
     "/answers/main.ts": "export function named(callee:unknown):boolean{return callee(missingArgument);}"

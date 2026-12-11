@@ -1,7 +1,7 @@
 import { hasExactProviderConstructorDeclarations } from "../../../extensions/provider-materialization-integration.js";
 import { LiteralConstructionOwner } from "./literal-creation.js";
 import { activeBackingCandidate, checkedComponent, withBackingConstraint } from "./backing-constraint-evidence.js";
-import { retainErrorOperandSource } from "./source-type-answers.js";
+import { retainDirectErrorSource, retainErrorOperandSource } from "./source-type-answers.js";
 import { retainFlowExpressionType } from "./types.js";
 import { admitNativeChecker, markNativeCheckerProvisional } from "../resource-admission.js";
 import { IsAssignmentOperator } from "../../ast/generated/predicates.js";
@@ -74,7 +74,7 @@ import { ScriptTargetES2016, ScriptTargetES2021, CompilerOptions_GetUseDefineFor
 import { Checker_checkExternalEmitHelpers } from "../checker.js";
 import { LanguageFeatureMinimumTarget, ExternalEmitHelpersForAwaitOfIncludes, ExternalEmitHelpersAsyncDelegatorIncludes, ExternalEmitHelpersClassPrivateFieldIn } from "../types.js";
 import { Checker_checkSourceElements, Checker_checkSourceElement, Checker_checkUnusedRenamedBindingElements, Checker_error, Checker_errorOrSuggestion, Checker_reportUnused, Checker_checkNaNEquality, Checker_checkAssertionDeferred, keyBuilder_writeInt, Checker_checkThisBeforeSuper, Checker_checkAssertion } from "./support.js";
-import { Checker_checkReflectCollision, Checker_checkWeakMapSetCollision } from "./support.js";
+import { Checker_checkReflectCollision, Checker_checkWeakMapSetCollision, retainOccurrenceFailure } from "./support.js";
 import { Checker_getSuggestedBooleanOperator, Checker_isSideEffectFree, Checker_isContextSensitive, Checker_isConstContext, Checker_getThisContainer } from "./support-queries.js";
 import {
   Checker_registerForUnusedIdentifiersCheck, Checker_checkVariableDeclarationList,
@@ -1954,15 +1954,17 @@ export function Checker_resolveNewExpressionWithEvidence(
   checkMode: CheckMode,
   output: { evidence?: ResolvedCallSelectionEvidence } | undefined, constructionOwner?: LiteralConstructionOwner,
 ): GoPtr<Signature> {
-  let expressionType = Checker_checkNonNullExpression(receiver, Node_Expression(node), constructionOwner);
+  const callee = Node_Expression(node);
+  const sourceCalleeType = Checker_checkNonNullExpression(receiver, callee, constructionOwner);
   const selectedOutput = output;
-  if (expressionType === receiver!.silentNeverType) {
+  if (sourceCalleeType === receiver!.silentNeverType) {
     return receiver!.silentNeverSignature;
   }
-  const sourceCalleeType = expressionType;
-  expressionType = Checker_getApparentType(receiver, expressionType);
+  const expressionType = Checker_getApparentType(receiver, sourceCalleeType);
   if (Checker_isErrorType(receiver, expressionType)) {
-    return Checker_resolveErrorCall(receiver, node, constructionOwner);
+    const recovery = Checker_resolveErrorCall(receiver, node, constructionOwner);
+    if (sourceCalleeType === receiver!.errorType) retainErrorOperandSource(receiver!, node, checkMode, callee);
+    return recovery;
   }
   if (IsTypeAny(expressionType)) {
     if ((Node_TypeArguments(node) ?? []).length !== 0) {
@@ -1980,13 +1982,13 @@ export function Checker_resolveNewExpressionWithEvidence(
       return Checker_resolveErrorCall(receiver, node, constructionOwner);
     }
     if (someSignature(constructSignatures, (signature) => (signature!.flags & SignatureFlagsAbstract) !== 0)) {
-      Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class);
+      retainOccurrenceFailure(receiver!, node, Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class));
       return Checker_resolveErrorCall(receiver, node, constructionOwner);
     }
     if (expressionType!["symbol"] !== undefined) {
       const valueDeclaration = GetClassLikeDeclarationOfSymbol(expressionType!["symbol"]);
       if (valueDeclaration !== undefined && HasModifier(valueDeclaration, ModifierFlagsAbstract)) {
-        Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class);
+        retainOccurrenceFailure(receiver!, node, Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class));
         return Checker_resolveErrorCall(receiver, node, constructionOwner);
       }
     }
@@ -2026,8 +2028,11 @@ export function Checker_resolveNewExpressionWithEvidence(
     }
     return signature;
   }
-  Checker_invocationError(receiver, Node_Expression(node), expressionType, SignatureKindConstruct, undefined);
-  return Checker_resolveErrorCall(receiver, node, constructionOwner);
+  const original = Checker_invocationError(receiver, callee, expressionType, SignatureKindConstruct, undefined);
+  const recovery = Checker_resolveErrorCall(receiver, node, constructionOwner);
+  if (original !== undefined && recovery === receiver!.unknownSignature && checkMode === CheckModeNormal && receiver!.flowLoopStack.length === 0)
+    retainDirectErrorSource(receiver!, node!, original);
+  return recovery;
 }
 
 /**
