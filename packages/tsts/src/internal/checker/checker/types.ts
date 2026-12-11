@@ -104,7 +104,7 @@ import { Checker_getIndexInfoOfType, indexedAccessTypeEx, type MappedIndexedSour
 import { Checker_getEffectiveRestType, Checker_getMinArgumentCount, Checker_reportDiagnostic, Checker_checkTypeAssignableToEx, Checker_checkTypeAssignableTo, Checker_getTypeAtPosition, Checker_isTypeAssignableTo, Checker_getKeyPropertyName, Checker_getConstituentTypeForKeyType, Checker_isTypeSubtypeOf, Checker_isTypeStrictSubtypeOf, Checker_getKnownKeysOfTupleType, Checker_sliceTupleType, Checker_getThisTypeOfSignature, Checker_isTypeRelatedTo } from "../relater.js";
 import { Checker_reportTypeNotIterableError, Checker_addDeferredDiagnostic, Checker_getIterationDiagnosticDetails, Checker_checkNonNullTypeWithReporter, Checker_reportObjectPossiblyNullOrUndefinedError, Checker_reportCircularityError, Checker_checkDeprecatedSignature, Checker_isErrorType, Checker_addErrorOrSuggestion, Checker_resolveErrorCall, Checker_invocationError } from "./diagnostics.js";
 import { Checker_getPropertyNameForKnownSymbolName, Checker_getTypeOfInitializer, Checker_includeUndefinedInIndexSignature, Checker_isConstantReference } from "../flow.js";
-import { Checker_checkSourceElement, Checker_checkSourceElements, Checker_error, Checker_errorOrSuggestion, keyBuilder_writeByte, keyBuilder_writeInt, Checker_findMixins } from "./support.js";
+import { Checker_checkSourceElement, Checker_checkSourceElements, Checker_error, Checker_errorOrSuggestion, keyBuilder_writeByte, keyBuilder_writeInt, Checker_findMixins, retainOccurrenceFailure } from "./support.js";
 import { Checker_TypeToString, Checker_TypeToStringEx, Checker_symbolToString } from "../printer.js";
 import { Checker_checkGrammarForGenerator, Checker_checkGrammarFunctionLikeDeclaration, Checker_checkGrammarObjectLiteralExpression, Checker_checkGrammarTypeOperatorNode, Checker_checkGrammarRegularExpressionLiteral, Checker_grammarErrorForTypeNode, Checker_grammarErrorOnNode, Checker_checkGrammarTaggedTemplateChain, Checker_checkGrammarTypeArguments, Checker_checkGrammarMethod, Checker_grammarErrorAtPos, Checker_checkGrammarMappedType } from "../grammarchecks.js";
 import type { LinkStore } from "../../core/linkstore.js";
@@ -4155,6 +4155,14 @@ export function Checker_checkObjectLiteral(receiver: GoPtr<Checker>, node: GoPtr
         default:
           t = Checker_checkObjectLiteralMethod(receiver, memberDecl, checkMode);
           break;
+      }
+      if (!inDestructuringPattern && checkMode === CheckModeNormal && receiver!.flowLoopStack.length === 0 &&
+        (IsPropertyAssignment(memberDecl) || IsShorthandPropertyAssignment(memberDecl))) {
+        const operand = IsPropertyAssignment(memberDecl) ? Node_Initializer(memberDecl) : Node_Name(memberDecl);
+        if (operand !== undefined && (t === receiver!.errorType || IsObjectLiteralExpression(operand))) {
+          const failure = sourceTypeAnswer(receiver, operand, t)?.causes[0];
+          retainOccurrenceFailure(receiver!, node, failure);
+        }
       }
       objectFlags |= (t!.objectFlags & ObjectFlagsPropagatingFlags) as ObjectFlags;
       let nameType: GoPtr<Type>;

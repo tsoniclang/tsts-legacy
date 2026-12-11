@@ -18,6 +18,54 @@ import { Node_Arguments, Node_Expression, Node_Type, SourceFile_Text } from "../
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Diagnostic_End, Diagnostic_Pos, type Diagnostic } from "../internal/ast/diagnostic.js";
 
+for (const checkers of [1, 4]) test(`object value uses retain only their original source failures on ${checkers} checkers`, () => {
+  const fileName = "/objects/main.ts";
+  const source = `type Item = {count:number; label:boolean};
+    type Name = number;
+    export function missing() { return {lost, label:true}; }
+    export function typeOnly() { return {Name, label:true}; }
+    export function shorthand(count:string):Item { return {count, label:true}; }
+    export function explicit(value:string):Item { return {count:value, label:true}; }
+    export function valid(count:number):Item { return {count, label:true}; }
+    export function suppressed(value:string):Item {
+      // @ts-expect-error
+      return {count:value, label:true};
+    }`;
+  const files = { "/objects/core.d.ts": testCoreDeclarations, [fileName]: source,
+    "/objects/peer.ts": "export const other = true;", "/objects/second.ts": "export const next = true;" };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/objects", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker, typeShape } = checked.getSourceFileQueries(file);
+  const original = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(original.map(row => row.code), [18004, 2693, 2322, 2322]);
+  const objects = findNodes(file, ast.children, ast.is.IsObjectLiteralExpression);
+  assert.equal(objects.length, 6);
+  for (const [index, literal] of objects.entries()) {
+    const [first, sibling] = ast.children(literal);
+    assert.ok(first && sibling);
+    const read = ast.as.AsPropertyAssignment(first)?.Initializer ?? ast.name(first);
+    const independent = ast.as.AsPropertyAssignment(sibling)?.Initializer;
+    assert.ok(read && independent);
+    const request = { kind: "expression", node: read } as const;
+    const stop = { index };
+    const refused = checker.acquireSourceType(request, () => stop);
+    assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+    const answer = checker.acquireSourceType(request, () => null);
+    assert.ok(answer.kind === "complete");
+    assert.equal(typeShape.isError(answer.value.type), index < 2);
+    const failure = original[index];
+    assert.equal(answer.value.causes.length, Number(failure !== undefined));
+    assert.equal(answer.value.causes[0] === failure, true);
+    assert.equal(checker.getTypeAtLocation(read)?.causes[0] === failure, true);
+    assert.deepEqual(checker.getTypeAtLocation(independent)?.causes, []);
+    const container = checker.getTypeAtLocation(literal);
+    assert.equal(container?.causes[0] === (index < 2 ? failure : undefined), true);
+  }
+});
+
 for (const checkers of [1, 4]) test(`a failed property type borrows the original annotation across member reads with ${checkers} checkers`, () => {
   const declarations = "export interface Model { required:MissingFirst; optional?:MissingSecond; good?:string; }";
   const main = `import type {Model} from "./model.js";
