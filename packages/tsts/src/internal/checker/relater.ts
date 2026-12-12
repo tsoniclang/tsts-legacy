@@ -134,7 +134,7 @@ import {
 } from "../diagnostics/generated/messages.js";
 import { TypeFlagsAnyOrUnknown, ElementFlagsRequired, ElementFlagsOptional, ElementFlagsFixed, ElementFlagsVariadic, SignatureFlagsConstruct, SignatureFlagsIsUntypedSignatureInJSFile, TypePredicateKindThis, TypePredicateKindIdentifier, TypePredicateKindAssertsThis, TypePredicateKindAssertsIdentifier } from "./types.js";
 import { UnionReductionLiteral, TypeSystemPropertyNameResolvedReturnType, someType, TypeFactsIsUndefinedOrNull, TypeFactsNEUndefined, getStringLiteralValue } from "./checker/state.js";
-import { Checker_compareProperties } from "./checker/support.js";
+import { Checker_compareProperties, retainOccurrenceFailure } from "./checker/support.js";
 import { IsTypeAny, hasDotDotDotToken, hasType, isObjectLiteralType } from "./utilities.js";
 import { IsNamedTupleMember, IsParameterDeclaration, IsIdentifier, IsBindingElement, IsTypePredicateNode, IsThisTypeNode, IsJsxAttributes, IsJsxAttribute, IsSpreadAssignment, IsSetAccessorDeclaration, IsGetAccessorDeclaration, IsMethodDeclaration, IsShorthandPropertyAssignment, IsPropertyAssignment, IsOmittedExpression, IsBlock } from "../ast/generated/predicates.js";
 import { IsFunctionLikeDeclaration } from "../ast/utilities.js";
@@ -1554,6 +1554,14 @@ export function Checker_elaborateElement(receiver: GoPtr<Checker>, source: GoPtr
     }
   }
   Checker_reportDiagnostic(receiver, diagnostic, diagnosticOutput);
+  if (diagnosticOutput === undefined) {
+    const element = prop?.Parent;
+    if (element?.Parent?.Kind === KindObjectLiteralExpression && Node_Name(element) === prop) {
+      const operand = IsPropertyAssignment(element) && Node_Initializer(element) === next ? next
+        : IsShorthandPropertyAssignment(element) && next === undefined ? prop : undefined;
+      retainOccurrenceFailure(receiver!, operand, diagnostic);
+    }
+  }
   return true;
 }
 

@@ -5,8 +5,9 @@ import type { GoPtr } from "../go/compat.js";
 import type { Context } from "../go/context.js";
 import { Background } from "../go/context.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
-import { Node_Arguments, Node_Expression, Node_PropertyNameOrName, Node_Symbol, Node_Text, SourceFile_FileName, SourceFile_Path } from "../internal/ast/ast.js";
+import { AsSourceFile, Node_Arguments, Node_Expression, Node_PropertyNameOrName, Node_Symbol, Node_Text, SourceFile_FileName, SourceFile_Path } from "../internal/ast/ast.js";
 import { AsExportDeclaration } from "../internal/ast/generated/casts.js";
+import { KindAwaitExpression, KindForOfStatement, KindSourceFile, KindYieldExpression } from "../internal/ast/generated/kinds.js";
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Node_Name } from "../internal/ast/spine.js";
 import type { Symbol } from "../internal/ast/symbol.js";
@@ -57,7 +58,6 @@ import {
 } from "../internal/ast/generated/predicates.js";
 import {
   GetSourceFileOfNode,
-  GetContainingFunction,
   IsCallOrNewExpression,
   IsFunctionLike,
   IsObjectLiteralMethod,
@@ -80,7 +80,6 @@ import { getExtensionHost } from "../extensions/host.js";
 import type { Program } from "../internal/compiler/program.js";
 import {
   Checker_GetPropertyOfType,
-  Checker_GetPropertiesOfType,
   Checker_ResolveName,
   Checker_GetSignaturesOfType,
   Checker_GetTypeOfPropertyOfType,
@@ -124,7 +123,7 @@ import {
   Checker_GetTypeAtLocation,
 } from "../internal/checker/checker/types.js";
 import { Checker_isAssignmentToReadonlyEntity } from "../internal/checker/checker/relations.js";
-import { AssignmentKindDefinite, AssignmentKindNone, getAssignmentTargetKind, isReservedMemberName } from "../internal/checker/utilities.js";
+import { AssignmentKindDefinite, AssignmentKindNone, getAssignmentTargetKind, getPropertyNameFromType, isReservedMemberName, isTypeUsableAsPropertyName } from "../internal/checker/utilities.js";
 import { Checker_getResolvedSourceIterationInfo } from "../internal/checker/checker/syntax-checking.js";
 import type { ExtensionCheckedIterationSelection } from "../internal/checker/checker/iteration-evidence.js";
 import {
@@ -142,7 +141,9 @@ import type {
 import { ContextFlagsNone, SignatureKindCall, SignatureKindConstruct, TypeFlagsNumberLiteral, TypeFlagsStringLiteral, TypeFlagsUniqueESSymbol } from "../internal/checker/types.js";
 import { Number_String } from "../internal/jsnum/string.js";
 import {
-  resolveSourceCallableCompletionInfo,
+  resolveSourceAsyncFunctionInfo,
+  resolveSourceAwaitInfo,
+  completedSourceCallableEnd,
   resolveSourceGeneratorInfo,
   resolveSourceResourceManagementInfo,
   resolveSourceWellKnownSymbolInfo,
@@ -153,14 +154,16 @@ import type { ResolvedSourceFlowConditionInfo } from "./source-flow-conditions.j
 export type { ResolvedSourceFlowCondition, ResolvedSourceFlowConditionInfo } from "./source-flow-conditions.js";
 
 export type {
-  ResolvedSourceCallableCompletionInfo,
+  ResolvedSourceAsyncFunctionInfo,
+  ResolvedSourceAwaitInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceWellKnownSymbolInfo,
   ResolvedSourceYieldInfo,
 } from "./source-control-flow-evidence.js";
 import type {
-  ResolvedSourceCallableCompletionInfo,
+  ResolvedSourceAsyncFunctionInfo,
+  ResolvedSourceAwaitInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceWellKnownSymbolInfo,
@@ -220,6 +223,7 @@ export type ResolvedSourcePropertyAccessInfo =
 export type ResolvedSourceElementAccessInfo = CheckerResolvedSourceElementAccessInfo & {
   readonly receiver: CheckerResolvedSourceElementAccessInfo["receiver"] & ResolvedSourceReceiverValueEvidence;
   readonly nativeArray: NativeArrayTypeInfo | null;
+  readonly property: TypePropertyHeader | null;
 };
 export type ResolvedSourceIterationInfo = ExtensionCheckedIterationSelection;
 
@@ -336,15 +340,24 @@ export interface TypeCheckerQueries {
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourcePropertyAccessInfo, Stop>;
   readonly acquireResolvedElementAccess: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceElementAccessInfo, Stop>;
-  readonly getResolvedIterationInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceIterationInfo>;
-  readonly getResolvedObjectLiteralElementInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceObjectLiteralElementInfo>;
+  readonly acquireResolvedIteration: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceIterationInfo, Stop>;
+  readonly acquireResolvedObjectLiteralElement: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceObjectLiteralElementInfo, Stop>;
   readonly getResolvedStorageInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceStorageInfo>;
   readonly acquireResolvedStorage: <Stop extends object>(node: GoPtr<Node>,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceStorageInfo, Stop>;
-  readonly getResolvedCallableCompletionInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceCallableCompletionInfo>;
+  readonly acquireCallableEnd: <Stop extends object>(declaration: GoPtr<Node>, body: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<boolean, Stop>;
   readonly getResolvedFlowConditionInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceFlowConditionInfo>;
-  readonly getResolvedGeneratorInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceGeneratorInfo>;
-  readonly getResolvedYieldInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceYieldInfo>;
+  readonly acquireResolvedGenerator: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceGeneratorInfo, Stop>;
+  readonly acquireResolvedAsyncFunction: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceAsyncFunctionInfo, Stop>;
+  readonly acquireResolvedAwait: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceAwaitInfo, Stop>;
+  readonly acquireResolvedYield: <Stop extends object>(node: GoPtr<Node>,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<ResolvedSourceYieldInfo, Stop>;
   readonly getResolvedWellKnownSymbolInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceWellKnownSymbolInfo>;
   readonly getResolvedResourceManagementInfo: (node: GoPtr<Node>) => GoPtr<ResolvedSourceResourceManagementInfo>;
   readonly getReturnTypeOfSignature: (signature: GoPtr<Signature>) => GoPtr<ResolvedSourceTypeInfo>;
@@ -447,8 +460,9 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
         const resolved = withResolvedSourceReceiverValueEvidence(checker, selected);
         if (resolved === undefined) return undefined;
         const nativeArray = nativeArrayIndexOf(checker, selected);
+        const property = selectedSourceProperty(checker, selected);
         admitNativeChecker(checker, "retained", 2);
-        const offered: ResolvedSourceElementAccessInfo = Object.freeze({ ...resolved, nativeArray });
+        const offered: ResolvedSourceElementAccessInfo = Object.freeze({ ...resolved, nativeArray, property });
         elementAccessInfos.set(node, offered);
         return offered;
       }));
@@ -457,8 +471,50 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
     return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
   };
   const iterationInfos = new WeakMap<Node, ResolvedSourceIterationInfo>();
+  const readOccurrence = <Value, Stop extends object>(node: GoPtr<Node>, admit: NativeCheckerAdmission<Stop>,
+    read: (checker: Checker, sourceFile: SourceFile, node: Node, kind: Node["Kind"]) => Value | undefined):
+    NativeCheckerResult<Value, Stop> => {
+    if (node === undefined) return { kind: "unavailable" };
+    let stopped = admit("work", 1);
+    if (stopped !== null) return { kind: "refused", stop: stopped };
+    const kind = node.Kind;
+    let current = node;
+    let currentKind = kind;
+    while (currentKind !== KindSourceFile) {
+      stopped = admit("work", 1);
+      if (stopped !== null) return { kind: "refused", stop: stopped };
+      const parent = current.Parent;
+      if (parent === undefined) return { kind: "unavailable" };
+      stopped = admit("work", 1);
+      if (stopped !== null) return { kind: "refused", stop: stopped };
+      current = parent;
+      currentKind = current.Kind;
+    }
+    stopped = admit("work", 1);
+    if (stopped !== null) return { kind: "refused", stop: stopped };
+    const sourceFile = AsSourceFile(current);
+    if (sourceFile === undefined) return { kind: "unavailable" };
+    const context = defaultOptions.context ?? Background();
+    const result = withSourceFileChecker(program, defaultOptions.sourceFile, sourceFile, context, checker =>
+      acquireLeasedChecker(checker, WithCheckerLifetime(context, CheckerLifetimeDiagnostics), admit,
+        () => read(checker, sourceFile, node, kind)));
+    if (result === undefined || result.kind === "unavailable") return { kind: "unavailable" };
+    if (result.kind === "refused") return result;
+    return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
+  };
+  const readIteration = (checker: Checker, sourceFile: SourceFile, node: Node, kind: Node["Kind"]) => {
+    if (kind === KindForOfStatement) return Checker_getResolvedSourceIterationInfo(checker, sourceFile, node, kind);
+    admitNativeChecker(checker, "work");
+    const known = iterationInfos.get(node);
+    if (known !== undefined) return known;
+    const selected = Checker_getResolvedSourceIterationInfo(checker, sourceFile, node, kind);
+    if (selected !== undefined) {
+      admitNativeChecker(checker, "retained");
+      iterationInfos.set(node, selected);
+    }
+    return selected;
+  };
   const objectLiteralElementInfos = new WeakMap<Node, ResolvedSourceObjectLiteralElementInfo>();
-  const objectLiteralElementSymbols = new WeakMap<Type, ReadonlyMap<Node, Symbol>>();
   const storageInfos = new WeakMap<Node, ResolvedSourceStorageInfo>();
   const readStorage = <Stop extends object>(node: GoPtr<Node>, admit: NativeCheckerAdmission<Stop> | null):
     NativeCheckerResult<ResolvedSourceStorageInfo, Stop> => {
@@ -493,10 +549,20 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
     storageInfos.set(node, completed);
     return { kind: "complete", value: completed };
   };
-  const callableCompletionInfos = new WeakMap<Node, ResolvedSourceCallableCompletionInfo>();
   const flowConditionInfos = new WeakMap<Node, ResolvedSourceFlowConditionInfo>();
   const generatorInfos = new WeakMap<Node, ResolvedSourceGeneratorInfo>();
   const yieldInfos = new WeakMap<Node, ResolvedSourceYieldInfo>();
+  const readGenerator = (checker: Checker, sourceFile: SourceFile, declaration: Node) => {
+    admitNativeChecker(checker, "work");
+    const known = generatorInfos.get(declaration);
+    if (known !== undefined) return known;
+    const selected = resolveSourceGeneratorInfo(checker, sourceFile, declaration);
+    if (selected !== undefined) {
+      admitNativeChecker(checker, "retained");
+      generatorInfos.set(declaration, selected);
+    }
+    return selected;
+  };
   const wellKnownSymbolInfos = new WeakMap<Node, ResolvedSourceWellKnownSymbolInfo>();
   const resourceManagementInfos = new WeakMap<Node, ResolvedSourceResourceManagementInfo>();
   const queries: TypeCheckerQueries = {
@@ -647,42 +713,46 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
     acquireResolvedCall: (node, admit) => readCall(node, { kind: "ready", admit }),
     acquireResolvedPropertyAccess: readProperty,
     acquireResolvedElementAccess: readElement,
-    getResolvedIterationInfo: (node) =>
-      memoizeResolvedNodeQuery(iterationInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) =>
-          Checker_getResolvedSourceIterationInfo(checker, node))),
-    getResolvedObjectLiteralElementInfo: (node) =>
-      memoizeResolvedNodeQuery(objectLiteralElementInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) =>
-          getResolvedSourceObjectLiteralElementInfo(checker, node, objectLiteralElementSymbols))),
+    acquireResolvedIteration: (node, admit) => readOccurrence(node, admit, readIteration),
+    acquireResolvedObjectLiteralElement: (element, admit) => readOccurrence(element, admit, (checker, _file, node) => {
+      admitNativeChecker(checker, "work");
+      const known = objectLiteralElementInfos.get(node);
+      if (known !== undefined) return known;
+      const resolved = getResolvedSourceObjectLiteralElementInfo(checker, node);
+      if (resolved !== undefined) {
+        admitNativeChecker(checker, "retained");
+        objectLiteralElementInfos.set(node, resolved);
+      }
+      return resolved;
+    }),
     getResolvedStorageInfo: (node) => {
       const result = readStorage(node, null);
       return result.kind === "complete" ? result.value : undefined;
     },
     acquireResolvedStorage: readStorage,
-    getResolvedCallableCompletionInfo: (node) =>
-      memoizeResolvedNodeQuery(callableCompletionInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) =>
-          resolveSourceCallableCompletionInfo(checker, node))),
+    acquireCallableEnd: (declaration, body, admit) => readOccurrence(declaration, admit, (checker, file, node) =>
+      completedSourceCallableEnd(checker, file, node, body)),
     getResolvedFlowConditionInfo: (node) =>
       memoizeResolvedNodeQuery(flowConditionInfos, node, () =>
         withCheckerForNode(program, node, defaultOptions, (checker) =>
           resolveSourceFlowConditionInfo(checker, node))),
-    getResolvedGeneratorInfo: (node) =>
-      memoizeResolvedNodeQuery(generatorInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) =>
-          resolveSourceGeneratorInfo(checker, node))),
-    getResolvedYieldInfo: (node) =>
-      memoizeResolvedNodeQuery(yieldInfos, node, () =>
-        withCheckerForNode(program, node, defaultOptions, (checker) => {
-          const declaration = GetContainingFunction(node);
-          const generator = memoizeResolvedNodeQuery(
-            generatorInfos,
-            declaration,
-            () => resolveSourceGeneratorInfo(checker, declaration),
-          );
-          return resolveSourceYieldInfo(checker, node, generator);
-        })),
+    acquireResolvedGenerator: (node, admit) => readOccurrence(node, admit, readGenerator),
+    acquireResolvedAsyncFunction: (node, admit) => readOccurrence(node, admit, resolveSourceAsyncFunctionInfo),
+    acquireResolvedAwait: (node, admit) => readOccurrence(node, admit, (checker, file, occurrence, kind) =>
+      kind === KindAwaitExpression ? resolveSourceAwaitInfo(checker, file, occurrence) : undefined),
+    acquireResolvedYield: (node, admit) => readOccurrence(node, admit, (checker, sourceFile, occurrence, kind) => {
+      if (kind !== KindYieldExpression) return undefined;
+      admitNativeChecker(checker, "work");
+      const known = yieldInfos.get(occurrence);
+      if (known !== undefined) return known;
+      const selected = resolveSourceYieldInfo(checker, sourceFile, occurrence,
+        declaration => readGenerator(checker, sourceFile, declaration));
+      if (selected !== undefined) {
+        admitNativeChecker(checker, "retained");
+        yieldInfos.set(occurrence, selected);
+      }
+      return selected;
+    }),
     getResolvedWellKnownSymbolInfo: (node) =>
       memoizeResolvedNodeQuery(wellKnownSymbolInfos, node, () =>
         withCheckerForNode(program, node, defaultOptions, (checker) =>
@@ -770,15 +840,13 @@ export function createTypeCheckerQueries(program: GoPtr<Program>, defaultOptions
 }
 
 function getResolvedSourceObjectLiteralElementInfo(
-  checker: GoPtr<Checker>,
-  element: GoPtr<Node>,
-  symbolsByType: WeakMap<Type, ReadonlyMap<Node, Symbol>>,
+  checker: Checker,
+  element: Node,
 ): GoPtr<ResolvedSourceObjectLiteralElementInfo> {
+  admitNativeChecker(checker, "work");
   const elementKind = resolvedSourceObjectLiteralElementKind(element);
-  const objectLiteral = element?.Parent;
-  if (checker === undefined || element === undefined || elementKind === undefined ||
-    objectLiteral === undefined ||
-    !IsObjectLiteralExpression(objectLiteral)) {
+  const objectLiteral = element.Parent;
+  if (elementKind === undefined || objectLiteral === undefined || !IsObjectLiteralExpression(objectLiteral)) {
     return undefined;
   }
   const objectLiteralType = Checker_GetTypeAtLocation(checker, objectLiteral);
@@ -791,35 +859,27 @@ function getResolvedSourceObjectLiteralElementInfo(
   if (objectLiteralType === undefined || sourceElementType === undefined) {
     return undefined;
   }
-  let symbols = symbolsByType.get(objectLiteralType);
-  if (symbols === undefined) {
-    const selected = new Map<Node, Symbol>();
-    const ambiguous = new Set<Node>();
-    for (const symbol of Checker_GetPropertiesOfType(checker, objectLiteralType)) {
-      if (symbol === undefined) continue;
-      for (const declaration of symbol.Declarations ?? []) {
-        if (declaration === undefined || ambiguous.has(declaration)) continue;
-        const prior = selected.get(declaration);
-        if (prior !== undefined && prior !== symbol) {
-          selected.delete(declaration);
-          ambiguous.add(declaration);
-        } else {
-          selected.set(declaration, symbol);
-        }
-      }
-    }
-    symbols = selected;
-    symbolsByType.set(objectLiteralType, symbols);
-  }
-  const sourceElementSymbol = symbols.get(element);
+  admitNativeChecker(checker, "work");
+  const keyType = Checker_getLiteralTypeFromPropertyName(checker, Node_Name(element));
+  if (keyType === undefined || !isTypeUsableAsPropertyName(keyType)) return undefined;
+  const key = getPropertyNameFromType(keyType);
+  admitNativeChecker(checker, "work", 1 + key.length);
+  const sourceElementSymbol = Checker_GetPropertyOfType(checker, objectLiteralType, key);
   if (sourceElementSymbol === undefined) return undefined;
+  const own = sourceElementSymbol.Declarations;
+  let found = false;
+  for (let index = 0; own !== undefined && index < own.length; ++index) {
+    admitNativeChecker(checker, "work");
+    if (own[index] === element) { found = true; break; }
+  }
+  if (!found) return undefined;
   const contextualElementType = contextualType === undefined
     ? undefined
     : Checker_getTypeOfPropertyOfContextualTypeEx(
         checker,
         contextualType,
         sourceElementSymbol.Name,
-        Checker_getLiteralTypeFromPropertyName(checker, Node_Name(element)),
+        keyType,
       );
   const sourceSelectedSymbol = contextualElementType === undefined
     ? sourceElementSymbol
@@ -830,13 +890,18 @@ function getResolvedSourceObjectLiteralElementInfo(
   if (sourceSelectedType === undefined) {
     return undefined;
   }
-  const rawSourceSelectedDeclarations = sourceSelectedSymbol?.Declarations ?? [];
-  if (rawSourceSelectedDeclarations.some((declaration) => declaration === undefined)) {
-    return undefined;
+  admitNativeChecker(checker, "retained");
+  const sourceSelectedDeclarations: Node[] = [];
+  const declarations = sourceSelectedSymbol?.Declarations;
+  for (let index = 0; declarations !== undefined && index < declarations.length; ++index) {
+    admitNativeChecker(checker, "work");
+    const declaration = declarations[index];
+    if (declaration === undefined) return undefined;
+    admitNativeChecker(checker, "retained");
+    sourceSelectedDeclarations.push(declaration);
   }
-  const sourceSelectedDeclarations = Object.freeze([
-    ...rawSourceSelectedDeclarations,
-  ] as Node[]);
+  const sourceSelectedDeclaration = sourceSelectedSymbol?.ValueDeclaration ?? sourceSelectedDeclarations[0];
+  admitNativeChecker(checker, "retained");
   return Object.freeze({
     objectLiteral,
     element,
@@ -846,11 +911,8 @@ function getResolvedSourceObjectLiteralElementInfo(
     sourceElementSymbol,
     sourceElementType,
     ...(sourceSelectedSymbol === undefined ? {} : { sourceSelectedSymbol }),
-    ...(() => {
-      const sourceSelectedDeclaration = getPrimarySymbolDeclaration(sourceSelectedSymbol);
-      return sourceSelectedDeclaration === undefined ? {} : { sourceSelectedDeclaration };
-    })(),
-    sourceSelectedDeclarations,
+    ...(sourceSelectedDeclaration === undefined ? {} : { sourceSelectedDeclaration }),
+    sourceSelectedDeclarations: Object.freeze(sourceSelectedDeclarations),
     sourceSelectedType,
   });
 }
@@ -1029,8 +1091,7 @@ function withResolvedPropertyAccessEvidence(
   const { selectedIndex, ...access } = selected;
   const resolved = withResolvedSourceReceiverValueEvidence(checker, access);
   if (resolved === undefined) return undefined;
-  const property = selectedIndex !== undefined || selected.sourceSymbol === undefined || selected.selectedSymbol === undefined
-    ? null : Object.freeze(readTypePropertyHeader(checker, selected.sourceSymbol));
+  const property = selectedIndex === undefined ? selectedSourceProperty(checker, selected) : null;
   admitNativeChecker(checker, "retained", selectedIndex === undefined ? 1 : 3);
   const value: ResolvedSourcePropertyAccessInfo = {
     kind: "member",
@@ -1041,6 +1102,12 @@ function withResolvedPropertyAccessEvidence(
     }),
   };
   return value;
+}
+
+function selectedSourceProperty(checker: Checker,
+  selected: Pick<CheckerResolvedSourcePropertyAccessInfo, "sourceSymbol" | "selectedSymbol">): TypePropertyHeader | null {
+  if (selected.sourceSymbol === undefined || selected.selectedSymbol === undefined) return null;
+  return Object.freeze(readTypePropertyHeader(checker, selected.sourceSymbol));
 }
 
 function nativeArrayIndexOf(checker: Checker, selected: CheckerResolvedSourceElementAccessInfo): NativeArrayTypeInfo | null {

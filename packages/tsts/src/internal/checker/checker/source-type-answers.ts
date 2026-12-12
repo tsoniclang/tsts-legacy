@@ -1,4 +1,5 @@
 import type { Node } from "../../ast/spine.js";
+import { Node_Name } from "../../ast/spine.js";
 import type { Diagnostic } from "../../ast/diagnostic.js";
 import type { Symbol } from "../../ast/symbol.js";
 import { CheckModeNormal, type Checker, type CheckMode } from "./state.js";
@@ -7,7 +8,7 @@ import { SignatureFlagsCallChainFlags } from "../types.js";
 import { Node_Expression, Node_Symbol, Node_Type } from "../../ast/ast.js";
 import { AsTypeOperatorNode } from "../../ast/generated/casts.js";
 import { NodeFlagsOptionalChain, SymbolFlagsOptional, SymbolFlagsProperty, SymbolFlagsTransient } from "../../ast/generated/flags.js";
-import { KindCallExpression, KindIdentifier, KindNonNullExpression, KindParenthesizedExpression, KindParenthesizedType, KindReadonlyKeyword, KindTypeOperator } from "../../ast/generated/kinds.js";
+import { KindCallExpression, KindIdentifier, KindNewExpression, KindNonNullExpression, KindParenthesizedExpression, KindParenthesizedType, KindReadonlyKeyword, KindShorthandPropertyAssignment, KindTypeOperator } from "../../ast/generated/kinds.js";
 import { IsExpressionNode, IsPartOfTypeNode } from "../../ast/utilities.js";
 import { IsConstructorDeclaration, IsPropertySignatureDeclaration } from "../../ast/generated/predicates.js";
 import { LinkStore_Get, LinkStore_TryGet } from "../../core/linkstore.js";
@@ -88,6 +89,12 @@ export function sourceTypeAnswer(checker: Checker | undefined, node: Node | unde
   return readSourceTypeAnswer(checker, node, type, admits, false);
 }
 
+function isSourceValueUse(node: Node): boolean {
+  const parent = node.Parent;
+  return IsExpressionNode(node)
+    || parent?.Kind === KindShorthandPropertyAssignment && Node_Name(parent) === node;
+}
+
 export function borrowedSourceTypeAnswer(checker: Checker, anchor: Node, type: Type,
   admits: CheckerDiagnosticMembership | undefined): SourceTypeAnswer {
   admitNativeChecker(checker, "work");
@@ -95,12 +102,34 @@ export function borrowedSourceTypeAnswer(checker: Checker, anchor: Node, type: T
     const symbol = Node_Symbol(anchor);
     return withCause(type, symbol === undefined ? undefined : admittedCause(retainedAliasFailure(checker, anchor, symbol, true), admits));
   }
-  const errorExpression = type === checker.errorType && IsExpressionNode(anchor) && !IsPartOfTypeNode(anchor);
+  const errorExpression = type === checker.errorType && isSourceValueUse(anchor) && !IsPartOfTypeNode(anchor);
   return readSourceTypeAnswer(checker, anchor, type, admits, !errorExpression);
 }
 
-function errorOperandSource(checker: Checker, operand: Node | undefined): Node | undefined {
-  const answer = sourceTypeAnswer(checker, operand, checker.errorType);
+function retainErrorSource(checker: Checker, result: Node, type: Type | undefined, source: BorrowedTypeSource | undefined): void {
+  if (source === undefined) return;
+  const links = LinkStore_Get(checker.typeNodeLinks, result)!;
+  if (links.resolutionFailure !== undefined || links.grammarFailure !== undefined || links.declarationFailure !== undefined) return;
+  links.resolvedType = type;
+  links.resolvedTypeSource = source;
+}
+
+export function retainFailedPropertySource(checker: Checker, result: Node, mode: CheckMode, type: Type, property: Symbol | undefined): void {
+  if (mode !== CheckModeNormal || checker.flowLoopStack.length !== 0) return;
+  const declaration = property?.ValueDeclaration;
+  if (declaration !== undefined && IsPropertySignatureDeclaration(declaration)
+    && property?.Declarations?.length === 1 && property.Declarations[0] === declaration && Node_Symbol(declaration) === property)
+    retainErrorSource(checker, result, type, Node_Type(declaration));
+}
+
+export function retainFailedReceiverSource(checker: Checker, result: Node, mode: CheckMode, type: Type | undefined,
+  operand: Node | undefined, operandType: Type): void {
+  if (mode === CheckModeNormal && checker.flowLoopStack.length === 0)
+    retainErrorSource(checker, result, type, errorOperandSource(checker, operand, operandType));
+}
+
+function errorOperandSource(checker: Checker, operand: Node | undefined, type = checker.errorType): Node | undefined {
+  const answer = sourceTypeAnswer(checker, operand, type);
   if (answer === undefined) return undefined;
   const source = answer.borrowedFrom;
   if (source !== undefined) return "Kind" in source ? source : operand;
@@ -121,10 +150,13 @@ export function retainHeritageFailure(checker: Checker, operand: Node, cause: Di
   delete links.resolvedTypeSource;
 }
 
-export function completedCallErrorAnswer(checker: Checker, node: Node | undefined,
+export function completedInvocationErrorAnswer(checker: Checker, node: Node | undefined,
   admits: CheckerDiagnosticMembership | undefined): SourceTypeAnswer | undefined {
-  if (node?.Kind !== KindCallExpression) return undefined;
+  if (node?.Kind !== KindCallExpression && node?.Kind !== KindNewExpression) return undefined;
   const retained = LinkStore_TryGet(checker.typeNodeLinks, node);
+  const error = checker.errorType;
+  if (node.Kind === KindNewExpression && retained?.declarationFailure !== undefined && error !== undefined)
+    return withCause(error, admittedCause(retained.declarationFailure, admits));
   if (retained === undefined || retained.resolvedType === undefined || retained.resolvedType !== checker.errorType
     || retained.resolutionFailure === undefined
     || retained.declarationFailure !== undefined || retained.grammarFailure !== undefined) return undefined;
@@ -138,12 +170,7 @@ export function retainErrorOperandSource(checker: Checker, result: Node | undefi
   const second = errorOperandSource(checker, right);
   const source = first === undefined || second === undefined || first === second
     ? first ?? second : [first, second] as const;
-  if (source === undefined) return;
-  const type = checker.errorType;
-  const links = LinkStore_Get(checker.typeNodeLinks, result)!;
-  if (links.resolvedType === type && links.resolutionFailure !== undefined) return;
-  links.resolvedType = type;
-  links.resolvedTypeSource = source;
+  retainErrorSource(checker, result, checker.errorType, source);
 }
 
 function completedTypeSource(retained: TypeNodeLinks): BorrowedTypeSource | IndexedTypeReadSource | undefined {
@@ -160,13 +187,22 @@ function isCompletedSourceType(checker: Checker, node: Node | undefined, type: T
     && links.grammarFailure === undefined && links.declarationFailure === undefined;
 }
 
-export function completedRequiredPropertySource(checker: Checker, property: Symbol, type: Type): Node | undefined {
-  if (type === checker.errorType || (property.Flags & (SymbolFlagsProperty | SymbolFlagsOptional | SymbolFlagsTransient)) !== SymbolFlagsProperty)
+export function directPropertyAnnotation(checker: Checker, property: Symbol, type: Type): Node | undefined {
+  if (type === checker.errorType || (property.Flags & (SymbolFlagsProperty | SymbolFlagsTransient)) !== SymbolFlagsProperty)
     return undefined;
   const declaration = property.ValueDeclaration;
   if (declaration === undefined || !IsPropertySignatureDeclaration(declaration) || property.Declarations?.length !== 1
     || property.Declarations[0] !== declaration || Node_Symbol(declaration) !== property) return undefined;
-  return completedAnnotationSource(checker, Node_Type(declaration), type);
+  return Node_Type(declaration);
+}
+
+export function completedRequiredPropertySource(checker: Checker, property: Symbol, type: Type): Node | undefined {
+  return (property.Flags & SymbolFlagsOptional) !== 0 ? undefined : completedAnnotationSource(checker, directPropertyAnnotation(checker, property, type), type);
+}
+
+export function completedRequiredPropertyAnnotation(checker: Checker, property: Symbol, type: Type): Node | undefined {
+  const annotation = (property.Flags & SymbolFlagsOptional) !== 0 ? undefined : directPropertyAnnotation(checker, property, type);
+  return isCompletedSourceType(checker, unparenthesizedTypeSource(checker, annotation), type) ? annotation : undefined;
 }
 
 export function completedAnnotationSource(checker: Checker, annotation: Node | undefined, type: Type): Node | undefined {
@@ -192,11 +228,16 @@ export function signatureReturnAnswer(checker: Checker | undefined, signature: S
   return typeSource !== undefined && answer.causes.length === 0 ? { ...answer, typeSource } : answer;
 }
 
-export function directTypeSource(checker: Checker, node: Node | undefined, type: Type): Node | undefined {
+function unparenthesizedTypeSource(checker: Checker, node: Node | undefined): Node | undefined {
   while (node?.Kind === KindParenthesizedType) {
     admitNativeChecker(checker, "work");
     node = Node_Type(node);
   }
+  return node;
+}
+
+export function directTypeSource(checker: Checker, annotation: Node | undefined, type: Type): Node | undefined {
+  const node = unparenthesizedTypeSource(checker, annotation);
   if (node === undefined) return undefined;
   const retained = LinkStore_TryGet(checker.typeNodeLinks, node);
   const source = retained?.resolvedType === type && retained.resolutionFailure === undefined && retained.grammarFailure === undefined
@@ -252,7 +293,7 @@ function readSourceTypeAnswer(checker: Checker, node: Node, type: Type,
   }
   if (!borrowed && type === checker.errorType && current?.Kind === KindIdentifier && current.Parent !== undefined
     && (node.Kind === KindIdentifier || hasTransparentErrorOperand(node))
-    && !IsPartOfTypeNode(current) && IsExpressionNode(current)) {
+    && !IsPartOfTypeNode(current) && isSourceValueUse(current)) {
     const name = LinkStore_TryGet(checker.symbolNodeLinks, current);
     if (name !== undefined && name.resolvedSymbol === checker.unknownSymbol)
       return withCause(type, admittedCause(name.resolutionFailure, admits));

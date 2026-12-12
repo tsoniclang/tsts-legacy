@@ -1,16 +1,18 @@
 import { Node_Parameters, Node_Symbol, Node_Type, type Node } from "../internal/ast/ast.js";
 import { CheckFlagsInstantiated } from "../internal/ast/checkflags.js";
-import { AsTypeReferenceNode } from "../internal/ast/generated/casts.js";
-import { KindIdentifier, KindTypeParameter } from "../internal/ast/generated/kinds.js";
+import { AsParameterDeclaration, AsTypeReferenceNode, AsUnionTypeNode } from "../internal/ast/generated/casts.js";
+import { KindIdentifier, KindParameter, KindTypeParameter, KindUnionType } from "../internal/ast/generated/kinds.js";
+import { IsTupleTypeNode } from "../internal/ast/generated/predicates.js";
 import { IsFunctionLike } from "../internal/ast/utilities.js";
 import { originalSignatureDeclaration, completedAnnotationSource } from "../internal/checker/checker/source-type-answers.js";
 import type { Checker } from "../internal/checker/checker/state.js";
-import { signatureHasRestParameter } from "../internal/checker/checker/state.js";
+import { getTypeListKey, signatureHasRestParameter } from "../internal/checker/checker/state.js";
 import { Checker_isOptionalParameter } from "../internal/checker/utilities.js";
 import { IsTupleType } from "../internal/checker/exports.js";
-import { TypeMapper_Kind, TypeMapper_Map, TypeMapperKindArray, TypeMapperKindSimple } from "../internal/checker/mapper.js";
+import { TypeMapper_Kind, TypeMapper_Map, TypeMapperKindArray, TypeMapperKindSimple, type TypeMapper } from "../internal/checker/mapper.js";
 import { admitNativeChecker } from "../internal/checker/resource-admission.js";
-import { SignatureFlagsCallChainFlags, TypeFlagsTypeParameter, type Signature, type Type } from "../internal/checker/types.js";
+import { SignatureFlagsCallChainFlags, Type_AsObjectType, Type_AsTypeReference, Type_Target, Type_Types, TypeFlagsTypeParameter, TypeFlagsUnion,
+  type Signature, type Type } from "../internal/checker/types.js";
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 
 export interface CompletedTupleFormal {
@@ -18,6 +20,30 @@ export interface CompletedTupleFormal {
   readonly declaration: Node;
   readonly binder: Type;
   readonly selected: Type;
+}
+
+export interface CompletedRestTupleUnion {
+  readonly original: Signature;
+  readonly declaration: Node;
+  readonly selected: Type;
+  readonly arms: readonly CompletedRestTupleArm[];
+}
+
+interface CompletedRestTupleArm {
+  readonly annotation: Node;
+  readonly original: Type;
+  readonly selected: Type;
+}
+
+function completedFormalDeclaration(checker: Checker, signature: Signature, original: Signature, ordinal: number): Node | undefined {
+  const owner = originalSignatureDeclaration(checker, original);
+  if (owner === undefined || signature.declaration !== owner || !IsFunctionLike(owner)) return undefined;
+  const parameters = Node_Parameters(owner);
+  if (parameters.length !== signature.parameters.length || parameters.length !== original.parameters.length || ordinal >= parameters.length)
+    return undefined;
+  admitNativeChecker(checker, "work");
+  const declaration = parameters[ordinal];
+  return declaration?.Parent === owner ? declaration : undefined;
 }
 
 export function readCompletedTupleFormal(checker: Checker, signature: Signature, ordinal: number, selected: Type): CompletedTupleFormal | undefined {
@@ -30,16 +56,11 @@ export function readCompletedTupleFormal(checker: Checker, signature: Signature,
     || selected.checker !== checker || selected.alias !== undefined || !IsTupleType(selected)
     || signatureHasRestParameter(signature) && ordinal === signature.parameters.length - 1
     || signatureHasRestParameter(original) && ordinal === original.parameters.length - 1) return undefined;
-  const owner = originalSignatureDeclaration(checker, original);
-  if (owner === undefined || signature.declaration !== owner || !IsFunctionLike(owner)) return undefined;
-  const parameters = Node_Parameters(owner);
-  if (parameters.length !== signature.parameters.length || parameters.length !== original.parameters.length || ordinal >= parameters.length)
-    return undefined;
-  admitNativeChecker(checker, "work");
-  const declaration = parameters[ordinal];
+  const declaration = completedFormalDeclaration(checker, signature, original, ordinal);
+  if (declaration === undefined) return undefined;
   const originalSymbol = original.parameters[ordinal];
   const selectedSymbol = signature.parameters[ordinal];
-  if (declaration === undefined || declaration.Parent !== owner || originalSymbol === undefined || selectedSymbol === undefined
+  if (originalSymbol === undefined || selectedSymbol === undefined
     || Node_Symbol(declaration) !== originalSymbol || selectedSymbol.ValueDeclaration !== declaration
     || (selectedSymbol.CheckFlags & CheckFlagsInstantiated) === 0 || Checker_isOptionalParameter(checker, declaration))
     return undefined;
@@ -65,4 +86,103 @@ export function readCompletedTupleFormal(checker: Checker, signature: Signature,
     return undefined;
   admitNativeChecker(checker, "retained");
   return Object.freeze({ original, declaration, binder, selected });
+}
+
+function completedTupleImage(checker: Checker, tuple: Type, mapper: TypeMapper): Type | undefined {
+  if (tuple.alias !== undefined || !IsTupleType(tuple)) return undefined;
+  const reference = Type_AsTypeReference(tuple);
+  const inputs = reference?.resolvedTypeArguments;
+  const target = Type_Target(tuple);
+  if (inputs === undefined || target === undefined) return undefined;
+  let mapped: Type[] | null = null;
+  for (let ordinal = 0; ordinal < inputs.length; ordinal += 1) {
+    admitNativeChecker(checker, "work");
+    const source = inputs[ordinal];
+    if (source === undefined) return undefined;
+    const selected = TypeMapper_Map(mapper, source);
+    if (selected?.checker !== checker) return undefined;
+    if (selected !== source && mapped === null) {
+      admitNativeChecker(checker, "work", ordinal);
+      admitNativeChecker(checker, "retained", ordinal + 1);
+      mapped = [];
+      for (let earlier = 0; earlier < ordinal; earlier += 1) {
+        const retained = inputs[earlier];
+        if (retained === undefined) return undefined;
+        mapped.push(retained);
+      }
+    }
+    if (mapped !== null) {
+      admitNativeChecker(checker, "retained");
+      mapped.push(selected);
+    }
+  }
+  if (mapped === null) return tuple;
+  admitNativeChecker(checker, "work", mapped.length + 1);
+  return Type_AsObjectType(target)?.instantiations.get(getTypeListKey(mapped));
+}
+
+export function readCompletedRestTupleUnion(checker: Checker, signature: Signature, ordinal: number,
+  selected: Type): CompletedRestTupleUnion | undefined {
+  admitNativeChecker(checker, "work");
+  const original = signature.target;
+  const mapper = signature.mapper;
+  if (signature.checkerId !== checker.id || original?.checkerId !== checker.id || mapper === undefined
+    || signature.composite !== undefined || (signature.flags & SignatureFlagsCallChainFlags) !== 0
+    || selected.checker !== checker || selected.alias !== undefined || (selected.flags & TypeFlagsUnion) === 0
+    || !signatureHasRestParameter(signature) || !signatureHasRestParameter(original)
+    || ordinal !== signature.parameters.length - 1 || ordinal !== original.parameters.length - 1)
+    return undefined;
+  const mapperKind = TypeMapper_Kind(mapper);
+  if (mapperKind !== TypeMapperKindArray && mapperKind !== TypeMapperKindSimple) return undefined;
+  const declaration = completedFormalDeclaration(checker, signature, original, ordinal);
+  if (declaration?.Kind !== KindParameter) return undefined;
+  const syntax = AsParameterDeclaration(declaration);
+  const annotation = syntax?.Type;
+  const written = annotation?.Kind === KindUnionType ? AsUnionTypeNode(annotation)?.Types?.Nodes : undefined;
+  const originalSymbol = original.parameters[ordinal];
+  const selectedSymbol = signature.parameters[ordinal];
+  if (syntax?.DotDotDotToken === undefined || syntax.QuestionToken !== undefined || syntax.Initializer !== undefined
+    || written === undefined || written.length < 2 || originalSymbol === undefined || selectedSymbol === undefined
+    || Node_Symbol(declaration) !== originalSymbol || selectedSymbol.ValueDeclaration !== declaration
+    || (selectedSymbol.CheckFlags & CheckFlagsInstantiated) === 0)
+    return undefined;
+  const selectedLinks = LinkStore_TryGet(checker.valueSymbolLinks, selectedSymbol);
+  const originalType = LinkStore_TryGet(checker.valueSymbolLinks, originalSymbol)?.resolvedType;
+  if (selectedLinks?.target !== originalSymbol || selectedLinks.resolvedType !== selected || selectedLinks.mapper !== mapper
+    || originalType?.checker !== checker || originalType.alias !== undefined || (originalType.flags & TypeFlagsUnion) === 0
+    || completedAnnotationSource(checker, annotation, originalType) !== annotation)
+    return undefined;
+  const prior = Type_Types(originalType);
+  const actual = Type_Types(selected);
+  if (prior.length !== written.length || actual.length !== written.length) return undefined;
+  admitNativeChecker(checker, "retained", 3);
+  const unopened = new Set<Type>();
+  const ordinals = new Map<Type, number>();
+  const arms: CompletedRestTupleArm[] = [];
+  for (let position = 0; position < written.length; position += 1) {
+    admitNativeChecker(checker, "work");
+    const source = prior[position];
+    const result = actual[position];
+    if (source === undefined || result === undefined || unopened.has(source) || ordinals.has(result)) return undefined;
+    admitNativeChecker(checker, "retained", 2);
+    unopened.add(source);
+    ordinals.set(result, position);
+  }
+  for (let position = 0; position < written.length; position += 1) {
+    admitNativeChecker(checker, "work");
+    const arm = written[position];
+    const source = arm === undefined ? undefined : LinkStore_TryGet(checker.typeNodeLinks, arm)?.resolvedType;
+    if (arm === undefined || !IsTupleTypeNode(arm) || source === undefined || !unopened.delete(source)
+      || completedAnnotationSource(checker, arm, source) !== arm) return undefined;
+    const result = completedTupleImage(checker, source, mapper);
+    if (result === undefined) return undefined;
+    const selectedOrdinal = ordinals.get(result);
+    if (selectedOrdinal === undefined) return undefined;
+    admitNativeChecker(checker, "retained", 2);
+    arms[selectedOrdinal] = Object.freeze({ annotation: arm, original: source, selected: result });
+    ordinals.delete(result);
+  }
+  if (ordinals.size !== 0) return undefined;
+  admitNativeChecker(checker, "retained");
+  return Object.freeze({ original, declaration, selected, arms: Object.freeze(arms) });
 }

@@ -3,6 +3,100 @@ import { test } from "node:test";
 import { createCompilerSessionFromFiles } from "../index.js";
 import { findNodes, testCoreDeclarations, testNoLibCompilerOptions } from "../extensions/source-provider-test-support.js";
 
+test("a mapped indexed value comes from the selected value property, not the source of its key", () => {
+  const checked = createCompilerSessionFromFiles({ currentDirectory: "/src", files: {
+    "/src/core.d.ts": testCoreDeclarations,
+    "/src/index.ts": `
+      interface Left { id:number }
+      interface Right { id:number }
+      type Copy<T> = { [P in keyof T]:T[P] };
+      type Original = Copy<Left>;
+      type Peer = { [P in keyof Left]:Right[P] };
+      type Maybe = { [P in keyof Left]?:Left[P] };
+      type Constant = { [P in keyof Left]:number };
+      declare const original:Original, peer:Peer, constant:Constant, maybe:Maybe;
+      original.id; peer.id; constant.id; maybe.id;
+    `,
+  }, compilerOptions: { ...testNoLibCompilerOptions, strict:true } }).checkSource();
+  assert.equal(checked.diagnostics.length, 0);
+  const file = checked.getSourceFile("/src/index.ts");
+  assert.ok(file);
+  const { ast, typeShape } = checked.getSourceFileQueries(file);
+  const statements = ast.statements(file);
+  const [left, right] = statements.filter(ast.is.IsInterfaceDeclaration);
+  const annotations = [left, right].map(node => ast.typeNode(ast.members(node)[0]));
+  assert.ok(annotations[0] && annotations[1] && annotations[0] !== annotations[1]);
+  for (const [name, expected] of [["Original", annotations[0]], ["Peer", annotations[1]], ["Maybe", annotations[0]], ["Constant", undefined]] as const) {
+    const alias = statements.find(node => ast.text(ast.name(node)) === name);
+    const type = typeShape.getTypeFromTypeNode(ast.typeNode(alias))?.type;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const member = typeShape.getObjectPropertyInfo(type, "id");
+      assert.ok(member?.mapped);
+      assert.equal(member.mapped.valueSource === expected, true, name);
+    }
+  }
+});
+
+test("a mapped rest tuple union retains the authored alternatives of its exact original formal", () => {
+  const open = () => {
+    const checked = createCompilerSessionFromFiles({ currentDirectory: "/src", files: {
+      "/src/core.d.ts": testCoreDeclarations,
+      "/src/index.ts": `
+        interface Cursor<Value> { next(...[sent]: [] | [Value]): Value; }
+        type Flags = Cursor<boolean>;
+        type Counts = Cursor<number>;
+        declare const flags: Flags;
+        declare const counts: Counts;
+        flags.next();
+        counts.next(1);
+      `,
+    }, compilerOptions: { ...testNoLibCompilerOptions, strict: true } }).checkSource();
+    assert.equal(checked.diagnostics.length, 0);
+    const file = checked.getSourceFile("/src/index.ts");
+    assert.ok(file);
+    const { ast, typeShape: shape } = checked.getSourceFileQueries(file);
+    const signature = (name: string) => {
+      const alias = ast.statements(file).find(node => ast.is.IsTypeAliasDeclaration(node) && ast.text(ast.name(node)) === name);
+      const type = shape.getTypeFromTypeNode(ast.typeNode(alias))?.type;
+      const member = shape.getObjectPropertyInfo(type, "next");
+      assert.ok(member);
+      const signature = shape.getCallSignatures(member.type)[0];
+      assert.ok(signature);
+      const parameter = shape.getSignatureParameterInfos(signature)[0];
+      assert.equal(parameter?.parameterKind, "rest");
+      assert.ok(parameter);
+      return { signature, parameter };
+    };
+    return { shape, flags: signature("Flags"), counts: signature("Counts") };
+  };
+  const { shape, flags, counts } = open();
+  const trace: [string, number][] = [];
+  const receipt = shape.acquireCompletedRestTupleUnion(flags.signature, 0, flags.parameter.type,
+    (axis, units) => { trace.push([axis, units]); return null; });
+  assert.equal(receipt.kind, "complete");
+  assert.ok(receipt.kind === "complete" && flags.signature.target !== undefined);
+  assert.equal(receipt.value.original, flags.signature.target);
+  assert.equal(receipt.value.declaration, flags.parameter.declaration);
+  assert.equal(receipt.value.selected, flags.parameter.type);
+  assert.deepEqual(receipt.value.arms.map(row => row.selected), shape.getUnionOrIntersectionTypes(flags.parameter.type));
+  const element = receipt.value.arms.map(row => shape.getTupleInfo(row.selected)).find(tuple => tuple?.elements.length === 1)?.elements[0];
+  assert.equal(shape.isBooleanLike(element?.type), true);
+  assert.equal(shape.acquireCompletedRestTupleUnion(counts.signature, 0, flags.parameter.type, () => null).kind, "unavailable");
+  assert.equal(shape.acquireCompletedRestTupleUnion(flags.signature, 1, flags.parameter.type, () => null).kind, "unavailable");
+  assert.equal(open().shape.acquireCompletedRestTupleUnion(flags.signature, 0, flags.parameter.type,
+    () => assert.fail("a crossed session cannot reach the native mapper")).kind, "unavailable");
+  const stop = { kind: "original limit" };
+  for (let cut = 0; cut < trace.length; cut += 1) {
+    let reads = 0;
+    const result = shape.acquireCompletedRestTupleUnion(flags.signature, 0, flags.parameter.type, (axis, units) => {
+      assert.deepEqual([axis, units], trace[reads]);
+      return reads++ === cut ? stop : null;
+    });
+    assert.equal(reads, cut + 1);
+    assert.equal(result.kind === "refused" && result.stop === stop, true);
+  }
+});
+
 test("the completed native mapping authenticates only its exact required tuple formal", () => {
   function open() {
     const checked = createCompilerSessionFromFiles({ currentDirectory: "/src", files: {

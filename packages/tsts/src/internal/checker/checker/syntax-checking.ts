@@ -1,7 +1,7 @@
 import { hasExactProviderConstructorDeclarations } from "../../../extensions/provider-materialization-integration.js";
 import { LiteralConstructionOwner } from "./literal-creation.js";
 import { activeBackingCandidate, checkedComponent, withBackingConstraint } from "./backing-constraint-evidence.js";
-import { retainErrorOperandSource } from "./source-type-answers.js";
+import { retainDirectErrorSource, retainErrorOperandSource } from "./source-type-answers.js";
 import { retainFlowExpressionType } from "./types.js";
 import { admitNativeChecker, markNativeCheckerProvisional } from "../resource-admission.js";
 import { IsAssignmentOperator } from "../../ast/generated/predicates.js";
@@ -37,7 +37,7 @@ import {
   createExtensionForInIterationSelection,
   freezeExtensionCheckedIterationSelection,
 } from "./iteration-evidence.js";
-import type { ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
+import type { CompletedForOfSource, CompletedYieldSource, ExtensionCheckedIterationSelection } from "./iteration-evidence.js";
 import {
   CheckModeContextual, CheckModeInferential, CheckModeIsForSignatureHelp, CheckModeNormal, CheckModeSkipContextSensitive, CheckModeSkipGenericFunctions, InferenceFlagsSkippedGenericFunction, IterationTypeKindReturn, IterationTypeKindYield,
   IterationTypeKindNext, IterationUseForOf, IterationUseForAwaitOf, IterationUseSpread,
@@ -74,7 +74,7 @@ import { ScriptTargetES2016, ScriptTargetES2021, CompilerOptions_GetUseDefineFor
 import { Checker_checkExternalEmitHelpers } from "../checker.js";
 import { LanguageFeatureMinimumTarget, ExternalEmitHelpersForAwaitOfIncludes, ExternalEmitHelpersAsyncDelegatorIncludes, ExternalEmitHelpersClassPrivateFieldIn } from "../types.js";
 import { Checker_checkSourceElements, Checker_checkSourceElement, Checker_checkUnusedRenamedBindingElements, Checker_error, Checker_errorOrSuggestion, Checker_reportUnused, Checker_checkNaNEquality, Checker_checkAssertionDeferred, keyBuilder_writeInt, Checker_checkThisBeforeSuper, Checker_checkAssertion } from "./support.js";
-import { Checker_checkReflectCollision, Checker_checkWeakMapSetCollision } from "./support.js";
+import { Checker_checkReflectCollision, Checker_checkWeakMapSetCollision, retainOccurrenceFailure } from "./support.js";
 import { Checker_getSuggestedBooleanOperator, Checker_isSideEffectFree, Checker_isContextSensitive, Checker_isConstContext, Checker_getThisContainer } from "./support-queries.js";
 import {
   Checker_registerForUnusedIdentifiersCheck, Checker_checkVariableDeclarationList,
@@ -115,7 +115,7 @@ import {
 } from "../relater.js";
 import { Checker_allTypesAssignableToKind, Checker_checkDestructuringAssignment, Checker_checkAssignmentOperator, Checker_isTypeEqualityComparableTo, Checker_isTypeAssignableToKind, Checker_isTypeAssignableToKindEx, Checker_checkSatisfiesExpression } from "./relations.js";
 import {
-  Checker_checkForOfIterationWithExtensionSelection, Checker_checkIteratedTypeOrElementType, Checker_getNonNullableTypeIfNeeded,
+  Checker_checkForOfIterationWithExtensionSelection, Checker_checkIteratedTypeOrElementType, Checker_getIteratedTypeOrElementType, Checker_getNonNullableTypeIfNeeded,
   Checker_checkNonNullType, Checker_checkNonNullExpression, Checker_getTypeFromTypeNode,
   Checker_getUnaryResultType, Checker_checkArithmeticOperandType, Checker_bothAreBigIntLike,
   Checker_checkNullishCoalesceOperands, Checker_checkFunctionExpressionOrObjectLiteralMethodDeferred,
@@ -156,7 +156,7 @@ import { Every, FirstOrNil, IfElse, OrElse } from "../../core/core.js";
 import { TextRange_Contains } from "../../core/text.js";
 import { OrderedSet_Add, OrderedSet_Values, OrderedSet_Clear } from "../../collections/ordered_set.js";
 import { Set_Clear } from "../../collections/set.js";
-import { LinkStore_Get } from "../../core/linkstore.js";
+import { LinkStore_Get, LinkStore_TryGet } from "../../core/linkstore.js";
 import {
   type Kind,
   KindBlock, KindVariableDeclarationList, KindReturnStatement,
@@ -251,7 +251,7 @@ import { Exponentiation_cannot_be_performed_on_bigint_values_unless_the_target_o
 import { Checker_checkGrammarModifiers } from "../grammarchecks.js";
 import {
   ContextFlagsNone, TypeFlagsAnyOrUnknown, TypeFlagsNonPrimitive,
-  TypeFlagsInstantiableNonPrimitive, TypeFlagsNever, TypeFlagsPrimitive,
+  TypeFlagsInstantiableNonPrimitive, TypeFlagsNever, TypeFlagsObject, TypeFlagsPrimitive,
   TypeFlagsESSymbolLike, TypeFlagsBigIntLike, TypeFlagsUnion, TypeFlagsBooleanLike, TypeFlagsNumberLike, TypeFlagsStringLike,
 } from "../types.js";
 import { SymbolFlagsBlockScopedVariable, SymbolFlagsOptional, SymbolFlagsFunction, SymbolFlagsMethod } from "../../ast/generated/flags.js";
@@ -1954,15 +1954,17 @@ export function Checker_resolveNewExpressionWithEvidence(
   checkMode: CheckMode,
   output: { evidence?: ResolvedCallSelectionEvidence } | undefined, constructionOwner?: LiteralConstructionOwner,
 ): GoPtr<Signature> {
-  let expressionType = Checker_checkNonNullExpression(receiver, Node_Expression(node), constructionOwner);
+  const callee = Node_Expression(node);
+  const sourceCalleeType = Checker_checkNonNullExpression(receiver, callee, constructionOwner);
   const selectedOutput = output;
-  if (expressionType === receiver!.silentNeverType) {
+  if (sourceCalleeType === receiver!.silentNeverType) {
     return receiver!.silentNeverSignature;
   }
-  const sourceCalleeType = expressionType;
-  expressionType = Checker_getApparentType(receiver, expressionType);
+  const expressionType = Checker_getApparentType(receiver, sourceCalleeType);
   if (Checker_isErrorType(receiver, expressionType)) {
-    return Checker_resolveErrorCall(receiver, node, constructionOwner);
+    const recovery = Checker_resolveErrorCall(receiver, node, constructionOwner);
+    if (sourceCalleeType === receiver!.errorType) retainErrorOperandSource(receiver!, node, checkMode, callee);
+    return recovery;
   }
   if (IsTypeAny(expressionType)) {
     if ((Node_TypeArguments(node) ?? []).length !== 0) {
@@ -1980,13 +1982,13 @@ export function Checker_resolveNewExpressionWithEvidence(
       return Checker_resolveErrorCall(receiver, node, constructionOwner);
     }
     if (someSignature(constructSignatures, (signature) => (signature!.flags & SignatureFlagsAbstract) !== 0)) {
-      Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class);
+      retainOccurrenceFailure(receiver!, node, Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class));
       return Checker_resolveErrorCall(receiver, node, constructionOwner);
     }
     if (expressionType!["symbol"] !== undefined) {
       const valueDeclaration = GetClassLikeDeclarationOfSymbol(expressionType!["symbol"]);
       if (valueDeclaration !== undefined && HasModifier(valueDeclaration, ModifierFlagsAbstract)) {
-        Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class);
+        retainOccurrenceFailure(receiver!, node, Checker_error(receiver, node, Cannot_create_an_instance_of_an_abstract_class));
         return Checker_resolveErrorCall(receiver, node, constructionOwner);
       }
     }
@@ -2026,8 +2028,11 @@ export function Checker_resolveNewExpressionWithEvidence(
     }
     return signature;
   }
-  Checker_invocationError(receiver, Node_Expression(node), expressionType, SignatureKindConstruct, undefined);
-  return Checker_resolveErrorCall(receiver, node, constructionOwner);
+  const original = Checker_invocationError(receiver, callee, expressionType, SignatureKindConstruct, undefined);
+  const recovery = Checker_resolveErrorCall(receiver, node, constructionOwner);
+  if (original !== undefined && recovery === receiver!.unknownSignature && checkMode === CheckModeNormal && receiver!.flowLoopStack.length === 0)
+    retainDirectErrorSource(receiver!, node!, original);
+  return recovery;
 }
 
 /**
@@ -2330,10 +2335,28 @@ export function Checker_checkDeleteExpressionMustBeOptional(receiver: GoPtr<Chec
  */
 export function Checker_checkAwaitExpression(receiver: GoPtr<Checker>, node: GoPtr<Node>, constructionOwner?: LiteralConstructionOwner): GoPtr<Type> {
   Checker_checkGrammarAwaitOrAwaitUsing(receiver, node);
-  const operandType = Checker_checkExpression(receiver, Node_Expression(node), constructionOwner);
+  const expression = Node_Expression(node);
+  const operandType = Checker_checkExpression(receiver, expression, constructionOwner);
   const awaitedType = Checker_checkAwaitedType(receiver, operandType, true, node, Type_of_await_operand_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member);
   if (awaitedType === operandType && !Checker_isErrorType(receiver, awaitedType) && (operandType!.flags & TypeFlagsAnyOrUnknown) === 0) {
     Checker_addErrorOrSuggestion(receiver, false, createDiagnosticForNode(node, X_await_has_no_effect_on_the_type_of_this_expression));
+  }
+  if (node !== undefined && receiver !== undefined && receiver.saveDeferredDiagnostics && receiver.flowLoopStack.length === 0) {
+    admitNativeChecker(receiver, "work", 2);
+    const previous = LinkStore_TryGet(receiver.nodeLinks, node);
+    const route = operandType === undefined ? undefined : (operandType.flags & TypeFlagsPrimitive) !== 0 && operandType === awaitedType
+      ? "immediate" : (operandType.flags & TypeFlagsObject) !== 0 && operandType !== awaitedType ? receiver.promisedTypes?.get(operandType) : undefined;
+    if (expression === undefined || operandType === undefined || awaitedType === undefined || Checker_isErrorType(receiver, operandType)
+      || Checker_isErrorType(receiver, awaitedType) || route === undefined || route !== "immediate" && route.kind === "unselected") {
+      if (previous !== undefined) delete previous.completedAwait;
+    } else {
+      const known = previous?.completedAwait;
+      if (known?.expression !== expression || known.operandType !== operandType || known.completion !== awaitedType || known.route !== route) {
+        admitNativeChecker(receiver, "retained", previous === undefined ? 3 : 1);
+        const links = previous ?? LinkStore_Get(receiver.nodeLinks, node)!;
+        links.completedAwait = { expression, operandType, completion: awaitedType, route };
+      }
+    }
   }
   return awaitedType;
 }
@@ -2540,6 +2563,7 @@ function checkSpreadExpressionWithIteration(
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.checkYieldExpression","kind":"method","status":"implemented","sigHash":"ca5351ce5b1396a25f75d6b3f3665519cc09ba0f1c550fec2775a1fa0cd8b7e8","bodyHash":"f74258dfa6dabc87032d5f3162d9e7cdb7e79fffda3d5920dc3f9b8f2711db4d"}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"Retains the original checked yield operand, enclosing generator and channel results on its completed node link; the service does not recheck the expression."}
  *
  * Go source:
  * func (c *Checker) checkYieldExpression(node *ast.Node) *Type {
@@ -2645,24 +2669,51 @@ export function Checker_checkYieldExpression(receiver: GoPtr<Checker>, node: GoP
   if (returnType !== undefined && yieldedType !== undefined) {
     Checker_checkTypeAssignableToAndOptionallyElaborate(receiver, yieldedType, signatureYieldType, OrElse(expression, node), expression, undefined, undefined);
   }
-  if (yieldExpr.AsteriskToken !== undefined) {
+  const delegated = yieldExpr.AsteriskToken !== undefined;
+  let result: GoPtr<Type>;
+  if (delegated) {
     const use = IfElse(isAsync, IterationUseAsyncYieldStar, IterationUseYieldStar);
-    return OrElse(Checker_getIterationTypeOfIterable(receiver, use, IterationTypeKindReturn, yieldExpressionType, expression), receiver!.anyType);
-  }
-  if (returnType !== undefined) {
-    return OrElse(Checker_getIterationTypeOfGeneratorFunctionReturnType(receiver, IterationTypeKindNext, returnType, isAsync), receiver!.anyType);
-  }
-  let t = Checker_getContextualIterationType(receiver, IterationTypeKindNext, fn);
-  if (t === undefined) {
-    t = receiver!.anyType;
-    if (receiver!.noImplicitAny && !expressionResultIsUnused(node)) {
-      const contextualType = Checker_getContextualType(receiver, node, ContextFlagsNone);
-      if (contextualType === undefined || IsTypeAny(contextualType)) {
-        Checker_error(receiver, node, X_yield_expression_implicitly_results_in_an_any_type_because_its_containing_generator_lacks_a_return_type_annotation);
+    result = OrElse(Checker_getIterationTypeOfIterable(receiver, use, IterationTypeKindReturn, yieldExpressionType, expression), receiver!.anyType);
+  } else if (returnType !== undefined) {
+    result = OrElse(Checker_getIterationTypeOfGeneratorFunctionReturnType(receiver, IterationTypeKindNext, returnType, isAsync), receiver!.anyType);
+  } else {
+    result = Checker_getContextualIterationType(receiver, IterationTypeKindNext, fn);
+    if (result === undefined) {
+      result = receiver!.anyType;
+      if (receiver!.noImplicitAny && !expressionResultIsUnused(node)) {
+        const contextualType = Checker_getContextualType(receiver, node, ContextFlagsNone);
+        if (contextualType === undefined || IsTypeAny(contextualType)) {
+          Checker_error(receiver, node, X_yield_expression_implicitly_results_in_an_any_type_because_its_containing_generator_lacks_a_return_type_annotation);
+        }
       }
     }
   }
-  return t;
+  if (node !== undefined && receiver!.saveDeferredDiagnostics && receiver!.flowLoopStack.length === 0) {
+    const checker = receiver!;
+    admitNativeChecker(checker, "work");
+    const previous = LinkStore_TryGet(checker.nodeLinks, node);
+    const delegatedWith = delegated ? signatureNextType : null;
+    if (result === undefined || yieldedType === undefined || yieldExpressionType === undefined || delegatedWith === undefined
+      || Checker_isErrorType(checker, result) || Checker_isErrorType(checker, yieldedType) || Checker_isErrorType(checker, yieldExpressionType)) {
+      if (previous !== undefined) delete previous.completedYield;
+    } else {
+      const known = previous?.completedYield;
+      if (known?.declaration !== fn || known.expression !== expression || known.delegatedWith !== delegatedWith
+        || known.operandType !== yieldExpressionType || known.sourceYieldType !== yieldedType || known.sourceResumeType !== result) {
+        admitNativeChecker(checker, "retained", previous === undefined ? 3 : 1);
+        const links = previous ?? LinkStore_Get(checker.nodeLinks, node)!;
+        links.completedYield = { declaration: fn, expression, delegatedWith, operandType: yieldExpressionType, sourceYieldType: yieldedType, sourceResumeType: result };
+      }
+    }
+  }
+  return result;
+}
+
+export function Checker_getCompletedYieldSource(checker: Checker, sourceFile: GoPtr<SourceFile>, node: Node): GoPtr<CompletedYieldSource> {
+  admitNativeChecker(checker, "work");
+  if (sourceFile === undefined || LinkStore_TryGet(checker.sourceFileLinks, sourceFile)?.typeChecked !== true) return undefined;
+  admitNativeChecker(checker, "work");
+  return LinkStore_TryGet(checker.nodeLinks, node)?.completedYield;
 }
 
 /**
@@ -3710,27 +3761,58 @@ export function keyBuilder_writeNode(receiver: GoPtr<keyBuilder>, node: GoPtr<No
  * }
  */
 export function Checker_checkRightHandSideOfForOf(receiver: GoPtr<Checker>, statement: GoPtr<Node>): GoPtr<Type> {
-  const use = IfElse(AsForInOrOfStatement(statement)!.AwaitModifier !== undefined, IterationUseForAwaitOf, IterationUseForOf);
-  return Checker_checkIteratedTypeOrElementType(
-    receiver,
-    use,
-    Checker_checkNonNullExpression(receiver, Node_Expression(statement)),
-    receiver!.undefinedType,
-    Node_Expression(statement),
-  );
+  const checker = receiver!;
+  const data = AsForInOrOfStatement(statement)!;
+  const expression = data.Expression;
+  const asynchronous = data.AwaitModifier !== undefined;
+  const use = asynchronous ? IterationUseForAwaitOf : IterationUseForOf;
+  const iterable = Checker_checkNonNullExpression(checker, expression);
+  if (iterable === undefined || expression === undefined || statement === undefined) {
+    return Checker_checkIteratedTypeOrElementType(checker, use, iterable, checker.undefinedType, expression);
+  }
+  const element = IsTypeAny(iterable) ? iterable
+    : Checker_getIteratedTypeOrElementType(checker, use, iterable, checker.undefinedType, expression, true);
+  if (checker.saveDeferredDiagnostics && checker.flowLoopStack.length === 0) {
+    admitNativeChecker(checker, "work");
+    const previous = LinkStore_TryGet(checker.nodeLinks, statement);
+    if (element === undefined || Checker_isErrorType(checker, iterable) || Checker_isErrorType(checker, element)) {
+      if (previous !== undefined) delete previous.completedForOf;
+    } else {
+      const iterationKind = asynchronous ? "for-await-of" : "for-of";
+      const known = previous?.completedForOf;
+      if (known?.expression !== expression || known.iterationKind !== iterationKind
+        || known.sourceIterableType !== iterable || known.sourceElementType !== element) {
+        admitNativeChecker(checker, "retained", previous === undefined ? 3 : 1);
+        const links = previous ?? LinkStore_Get(checker.nodeLinks, statement)!;
+        links.completedForOf = { expression, iterationKind, sourceIterableType: iterable, sourceElementType: element };
+      }
+    }
+  }
+  return element ?? checker.anyType;
+}
+
+export function Checker_getCompletedForOfSource(
+  checker: Checker,
+  sourceFile: GoPtr<SourceFile>,
+  statement: Node,
+): GoPtr<CompletedForOfSource> {
+  admitNativeChecker(checker, "work");
+  if (sourceFile === undefined || LinkStore_TryGet(checker.sourceFileLinks, sourceFile)?.typeChecked !== true) return undefined;
+  admitNativeChecker(checker, "work");
+  return LinkStore_TryGet(checker.nodeLinks, statement)?.completedForOf;
 }
 
 export function Checker_getResolvedSourceIterationInfo(
-  receiver: GoPtr<Checker>,
-  statement: GoPtr<Node>,
+  receiver: Checker,
+  sourceFile: SourceFile,
+  statement: Node,
+  kind: Node["Kind"],
 ): ExtensionCheckedIterationSelection | undefined {
-  if (receiver === undefined || statement === undefined) {
-    return undefined;
-  }
-  if (statement.Kind === KindSpreadElement) {
+  if (kind === KindSpreadElement) {
     let selection: ExtensionCheckedIterationSelection | undefined;
     checkSpreadExpressionWithIteration(receiver, statement, CheckModeNormal, (sourceIterableType, sourceElementType) => {
-      selection = freezeExtensionCheckedIterationSelection({
+      admitNativeChecker(receiver, "retained", 2);
+      selection = freezeExtensionCheckedIterationSelection(receiver, {
         subject: { kind: "spread", node: statement },
         sourceIterableType,
         sourceElementType,
@@ -3738,7 +3820,7 @@ export function Checker_getResolvedSourceIterationInfo(
     });
     return selection;
   }
-  if (statement.Kind === KindForInStatement) {
+  if (kind === KindForInStatement) {
     const data = AsForInOrOfStatement(statement);
     const sourceIterableType = Checker_getNonNullableTypeIfNeeded(
       receiver,
@@ -3761,28 +3843,30 @@ export function Checker_getResolvedSourceIterationInfo(
     }
     return sourceElementType === undefined
       ? undefined
-      : createExtensionForInIterationSelection(statement, sourceIterableType, sourceElementType);
+      : createExtensionForInIterationSelection(receiver, statement, sourceIterableType, sourceElementType);
   }
-  if (statement.Kind !== KindForOfStatement) {
+  if (kind !== KindForOfStatement) {
     return undefined;
   }
-  const data = AsForInOrOfStatement(statement);
-  const sourceIterableType = Checker_checkNonNullExpression(receiver, data?.Expression);
-  if (sourceIterableType === undefined) {
-    return undefined;
-  }
-  const iterationKind = data?.AwaitModifier === undefined ? "for-of" : "for-await-of";
+  const source = Checker_getCompletedForOfSource(receiver, sourceFile, statement);
+  if (source === undefined) return undefined;
+  admitNativeChecker(receiver, "work");
+  const known = source.selection;
+  if (known !== undefined) return known;
+  admitNativeChecker(receiver, "work", 4);
   const selection = Checker_checkForOfIterationWithExtensionSelection(
     receiver,
     statement,
-    iterationKind,
-    sourceIterableType,
+    source.expression,
+    source.iterationKind,
+    source.sourceIterableType,
     receiver.undefinedType,
-    data?.Expression,
   ).selection;
-  return selection === undefined
-    ? undefined
-    : freezeExtensionCheckedIterationSelection(selection);
+  if (selection === undefined || selection.sourceElementType !== source.sourceElementType) return undefined;
+  const completed = freezeExtensionCheckedIterationSelection(receiver, selection);
+  admitNativeChecker(receiver, "retained");
+  source.selection = completed;
+  return completed;
 }
 
 /**

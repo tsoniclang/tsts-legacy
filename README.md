@@ -31,10 +31,10 @@ const selected = checked.checker.getResolvedCallInfo(call);
 ```
 
 Contextually checked object-literal members use the same atomic boundary. For
-example, given `const value: Counter = { next() { return 1; } }`, a target asks
-`getResolvedObjectLiteralElementInfo(nextMethod)` and receives the exact
+example, given `const value: Counter = { next() { return 1; } }`, the Host calls
+`acquireResolvedObjectLiteralElement(nextMethod, admit)`. A completed read supplies the exact
 contextual `Counter.next` symbol, declaration, and instantiated callable type.
-The target does not join the authored method to `Counter.next` by spelling.
+The target does not join the authored method to `Counter.next` by spelling. A refused read returns the original stop.
 
 `CheckedSourceProgram` owns the one shared AST, checker-query, type-shape, and
 source-fact capabilities. Targets do not construct query facades or select a
@@ -46,13 +46,13 @@ Direct queries return TS-Go semantic subjects and target-neutral selected
 source evidence. They do not publish target operations, target types, runtime
 carriers, or target diagnostics.
 
-`getResolvedCallableCompletionInfo(declaration)` returns the exact callable and
-whether its block can fall through, using the checker's existing end-flow
-reachability. For `function maybe(flag: boolean) { if (flag) return 1; }`,
-`canFallThrough` is true. It is false for `() => 1` and for a function whose
-body always returns, throws, or does not terminate. Bodyless declarations and
-non-callable syntax have no completion result. Results are immutable and
-memoized within the checked program; this query does not replay source analysis.
+`acquireCallableEnd(declaration, body, admit)` borrows the end reachability
+earned by the checker for that declaration's actual body. For
+`function maybe(flag: boolean) { if (flag) return 1; }` the completed value is
+true. It is false for `() => 1` and for a body that always returns, throws,
+or does not terminate. A bodyless declaration, an unrelated body, and an
+uncomputed end are unavailable, not false. Acquisition never rechecks control
+flow and returns the original refusal if its reader runs out of work.
 
 ## Source Extensions
 

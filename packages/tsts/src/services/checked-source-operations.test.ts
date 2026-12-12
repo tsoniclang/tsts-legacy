@@ -62,6 +62,39 @@ test("checked source exposes exact constructor selection through the direct call
   );
 });
 
+test("inherited calls retain the declaring class application separately from the concrete receiver", () => {
+  const source = checkedQueries(`
+    class Base<Slot> { use(argument: Slot): Slot { return argument; } }
+    class Flags extends Base<boolean> {}
+    class Numbers extends Base<number> {}
+    export function run(flags: Flags, numbers: Numbers, flag: boolean, value: number) {
+      flags.use(flag);
+      numbers.use(value);
+    }
+  `);
+  const calls = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsCallExpression);
+  assert.equal(calls.length, 2);
+  const applications = calls.map(call => {
+    const result = source.checker.acquireResolvedCall(call, () => null);
+    assert.ok(result.kind === "complete");
+    return requireApplicableCallInfo(result.value).selection.application;
+  });
+  const [flags, numbers] = applications;
+  assert.ok(flags?.receiver && flags.class && numbers?.receiver && numbers.class);
+  assert.equal(flags.class.declaration === numbers.class.declaration, true);
+  assert.equal(flags.class.owner === numbers.class.owner, true);
+  assert.equal(flags.class.application === flags.receiver.type || flags.class.application === numbers.class.application, false);
+  assert.equal(source.checker.typeToString(flags.receiver.type), "Flags");
+  assert.equal(source.checker.typeToString(numbers.receiver.type), "Numbers");
+  assert.equal(source.checker.typeToString(flags.class.application), "Base<boolean>");
+  assert.equal(source.checker.typeToString(numbers.class.application), "Base<number>");
+  assert.equal(flags.class.typeArguments.length, 1);
+  assert.equal(numbers.class.typeArguments.length, 1);
+  assert.equal(flags.class.typeArguments[0]?.declaration === numbers.class.typeArguments[0]?.declaration, true);
+  assert.equal(source.checker.typeToString(flags.class.typeArguments[0]?.checkedArgument), "boolean");
+  assert.equal(source.checker.typeToString(numbers.class.typeArguments[0]?.checkedArgument), "number");
+});
+
 test("a bounded call borrows only the actual completed invocation and original cutoff", () => {
   const open = () => {
     const source = checkedQueries("declare function selected(value: boolean): boolean; export const result = selected(true);");
@@ -741,6 +774,68 @@ test("bounded element acquisition retains the original checked write and exact i
     () => assert.fail("a foreign element cannot spend the local checker lease")).kind, "unavailable");
 });
 
+test("a computed selection retains the same authored getter and setter roles as a named selection", () => {
+  const open = () => {
+    const source = checkedQueries(`
+      class Cell {
+        get value(): boolean { return false; }
+        set value(argument: boolean) {}
+      }
+      function key(): "value" { return "value"; }
+      export function select(cell: Cell, flag: boolean) {
+        cell[key()]; cell[key()] = flag; cell[key()] ||= flag;
+        cell.value; cell.value = flag; cell.value ||= flag;
+      }
+    `);
+    const elements = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsElementAccessExpression);
+    const properties = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsPropertyAccessExpression);
+    assert.equal(elements.length, 3);
+    assert.equal(properties.length, 3);
+    return { source, elements, properties };
+  };
+  const { source, elements, properties } = open();
+  for (const [position, mode] of (["read", "write", "read-write"] as const).entries()) {
+    const bracket = elements[position];
+    const dot = properties[position];
+    assert.ok(bracket && dot);
+    const computed = source.checker.acquireResolvedElementAccess(bracket, () => null);
+    const named = source.checker.acquireResolvedPropertyAccess(dot, () => null);
+    assert.ok(computed.kind === "complete" && named.kind === "complete" && named.value.kind === "member");
+    assert.equal(computed.value.accessMode, mode);
+    assert.equal(computed.value.argument.expression === source.ast.as.AsElementAccessExpression(bracket)?.ArgumentExpression, true);
+    assert.equal(computed.value.property?.symbol === named.value.property?.symbol, true);
+    assert.equal(computed.value.property?.name, "value");
+    const { selectedReadDeclaration: getter, selectedWriteDeclaration: setter } = computed.value;
+    assert.equal(getter === named.value.selectedReadDeclaration && setter === named.value.selectedWriteDeclaration, true);
+    if (mode === "write") assert.equal(getter, undefined);
+    else assert.equal(getter === undefined ? undefined : source.ast.kindName(getter), "KindGetAccessor");
+    if (mode === "read") assert.equal(setter, undefined);
+    else assert.equal(setter === undefined ? undefined : source.ast.kindName(setter), "KindSetAccessor");
+  }
+  const original = { resource: "computed member acquisition" };
+  const fresh = open();
+  const update = fresh.elements[2];
+  assert.ok(update);
+  const coldTrace: unknown[] = [];
+  assert.equal(fresh.source.checker.acquireResolvedElementAccess(update, (axis, units) => {
+    coldTrace.push([axis, units]);
+    return null;
+  }).kind, "complete");
+  assert.ok(coldTrace.length > 0);
+  for (let cap = 0; cap < coldTrace.length; cap += 1) {
+    const trial = open();
+    const operand = trial.elements[2];
+    assert.ok(operand);
+    let reached = 0;
+    const refused = trial.source.checker.acquireResolvedElementAccess(operand, (axis, units): typeof original | null => {
+      assert.deepEqual([axis, units], coldTrace[reached]);
+      return reached++ === cap ? original : null;
+    });
+    assert.equal(reached, cap + 1);
+    assert.equal(refused.kind === "refused" && refused.stop === original, true);
+  }
+});
+
 test("a mutable array stays mutable without a ReadonlyArray declaration", () => {
   const source = checkedQueries(`
     export function exchange(target: boolean[], word: boolean) {
@@ -1204,10 +1299,12 @@ test("type-shape tuple evidence retains exact authored parameter declarations", 
   );
 });
 
-test("type-shape substitution evidence exposes the exact compiler-owned base and constraint", () => {
+test("the inference barrier exposes its base and original operand, not a branch constraint", () => {
   const source = checkedQueries(`
     type NoInfer<T> = intrinsic;
     function choose<T>(value: T, fallback: NoInfer<T>): T { return value; }
+    function plain(value: NoInfer<number>): number { return value; }
+    namespace Local { type NoInfer<T> = T; export let shadow: NoInfer<number>; }
   `);
   const identifiers = findNodes(
     source.sourceFile,
@@ -1218,11 +1315,24 @@ test("type-shape substitution evidence exposes the exact compiler-owned base and
   assert.ok(fallback !== undefined);
 
   const substitution = source.checker.getTypeAtLocation(fallback)?.type;
+  assert.ok(substitution !== undefined);
   const components = source.typeShape.getSubstitutionComponents(substitution);
-  assert.ok(components !== undefined);
+  assert.ok(components?.kind === "no-infer");
   assert.equal(source.typeShape.typeToString(components.base), "T");
-  assert.equal(source.typeShape.typeToString(components.constraint), "unknown");
+  assert.equal("constraint" in components, false);
+  assert.equal(source.typeShape.getSubstitutionComponents({ ...substitution }), undefined);
   assert.equal(source.typeShape.getSubstitutionComponents(components.base), undefined);
+  const references = findNodes(source.sourceFile, source.ast.children, source.ast.is.IsTypeReferenceNode)
+    .filter(node => source.ast.text(source.ast.as.AsTypeReferenceNode(node)?.TypeName) === "NoInfer");
+  assert.equal(references.length, 3);
+  for (const [index, reference] of references.entries()) {
+    assert.ok(reference !== undefined);
+    const actual = source.typeShape.getTypeFromTypeNode(reference)?.type;
+    assert.ok(actual !== undefined);
+    assert.equal(source.typeShape.isNoInferApplication(reference, actual), index < 2);
+    assert.equal(source.typeShape.isNoInferApplication(reference, { ...actual }), false);
+    assert.equal(source.typeShape.isNoInferApplication({ ...reference }, actual), false);
+  }
 });
 
 test("type-shape separates the real keyof target from the substituted branch parameter", () => {
@@ -1235,7 +1345,7 @@ test("type-shape separates the real keyof target from the substituted branch par
   assert.ok(keys !== undefined && indexed !== undefined);
   const target = typeShape.getKeyOfComponents(keys);
   const narrowed = typeShape.getSubstitutionComponents(indexed.indexType);
-  assert.ok(target !== undefined && narrowed !== undefined);
+  assert.ok(target !== undefined && narrowed?.kind === "constrained");
   assert.equal(target.target === indexed.objectType, true);
   assert.equal(target.indexFlags, IndexFlagsNone);
   assert.equal(narrowed.constraint === keys, true);
@@ -1257,7 +1367,7 @@ test("type-shape retains the owned template-literal constraint of a mapped tuple
   const indexed = typeShape.getIndexedAccessComponents(typeShape.getTypeFromTypeNode(access)?.type);
   assert.ok(indexed !== undefined);
   const selected = typeShape.getSubstitutionComponents(indexed.indexType);
-  assert.ok(selected !== undefined);
+  assert.ok(selected?.kind === "constrained");
   const operands = typeShape.getUnionOrIntersectionTypes(selected.constraint);
   const [number, numericText] = operands;
   assert.equal(operands.length, 2);
@@ -1284,6 +1394,8 @@ test("type-shape signature evidence expands inferred tuple-rest parameters exact
     interface Receiver { value: number }
     type Bound = (this: Receiver, delta: number) => number;
     declare const detached: OmitThisParameter<Bound>;
+    type Generic<T> = (this: Receiver, value: T) => T;
+    declare const applied: OmitThisParameter<Generic<string>>;
   `);
   const identifiers = findNodes(
     source.sourceFile,
@@ -1302,12 +1414,22 @@ test("type-shape signature evidence expands inferred tuple-rest parameters exact
     type: source.typeShape.typeToString(parameter.type),
     parameterKind: parameter.parameterKind,
     declarationName: source.ast.text(source.ast.name(parameter.declaration)),
+    originalTypeSource: parameter.typeSource !== undefined && parameter.typeSource === source.ast.typeNode(parameter.declaration),
   })), [{
     sourceName: "args",
     type: "number",
     parameterKind: "required",
     declarationName: "delta",
+    originalTypeSource: true,
   }]);
+  const applied = identifiers.find((node) => source.ast.text(node) === "applied");
+  assert.ok(applied !== undefined);
+  const [signature] = source.typeShape.getCallSignatures(source.checker.getTypeAtLocation(applied)?.type);
+  const [slot] = source.typeShape.getSignatureParameterInfos(signature);
+  assert.ok(slot !== undefined);
+  assert.equal(source.typeShape.typeToString(slot.type), "string");
+  assert.equal(source.ast.text(source.ast.name(slot.declaration)), "value");
+  assert.equal(slot.typeSource, undefined);
 });
 
 test("type-shape signature evidence preserves unexpanded array-rest ownership", () => {

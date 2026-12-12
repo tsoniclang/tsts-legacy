@@ -18,6 +18,241 @@ import { Node_Arguments, Node_Expression, Node_Type, SourceFile_Text } from "../
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Diagnostic_End, Diagnostic_Pos, type Diagnostic } from "../internal/ast/diagnostic.js";
 
+for (const checkers of [1, 4]) test(`private names retain their own original failed access with ${checkers} checkers`, () => {
+  const name = "/private/main.ts";
+  const source = `
+    class Base {
+      #value = "base";
+      read(peer: Base): string {
+        class Nested {
+          #value = "nested";
+          wrong(input: Base): string { return input.#value; }
+        }
+        return peer.#value;
+      }
+    }
+    export function outside(input: Base): string { return input.#value; }
+  `;
+  const files = { "/private/core.d.ts": testCoreDeclarations, [name]: source };
+  const checked = createCompilerSessionFromFiles({ currentDirectory: "/private", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, target: "esnext", checkers } }).checkSource();
+  const file = checked.getSourceFile(name);
+  assert.ok(file);
+  const { ast, checker } = checked.getSourceFileQueries(file);
+  const accesses = findNodes(file, ast.children, ast.is.IsPropertyAccessExpression);
+  assert.equal(accesses.length, 3);
+  const original = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(original.map(row => row.code), [18014, 18013]);
+  assert.equal(original[0]?.relatedInformation?.length, 2);
+  for (const [index, access] of accesses.entries()) {
+    const request = { kind: "expression", node: access } as const;
+    const stop = { index };
+    const cut = checker.acquireSourceType(request, () => stop);
+    assert.equal(cut.kind === "refused" && cut.stop === stop, true);
+    const answer = checker.acquireSourceType(request, () => null);
+    assert.ok(answer.kind === "complete");
+    const expected = index === 1 ? undefined : original[index === 0 ? 0 : 1];
+    assert.equal(answer.value.causes.length, Number(expected !== undefined));
+    assert.equal(answer.value.causes[0] === expected, true);
+  }
+});
+
+for (const checkers of [1, 4]) test(`object value uses retain only their original source failures on ${checkers} checkers`, () => {
+  const fileName = "/objects/main.ts";
+  const source = `type Item = {count:number; label:boolean};
+    type Name = number;
+    export function missing() { return {lost, label:true}; }
+    export function typeOnly() { return {Name, label:true}; }
+    export function shorthand(count:string):Item { return {count, label:true}; }
+    export function explicit(value:string):Item { return {count:value, label:true}; }
+    export function valid(count:number):Item { return {count, label:true}; }
+    export function suppressed(value:string):Item {
+      // @ts-expect-error
+      return {count:value, label:true};
+    }`;
+  const files = { "/objects/core.d.ts": testCoreDeclarations, [fileName]: source,
+    "/objects/peer.ts": "export const other = true;", "/objects/second.ts": "export const next = true;" };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/objects", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker, typeShape } = checked.getSourceFileQueries(file);
+  const original = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(original.map(row => row.code), [18004, 2693, 2322, 2322]);
+  const objects = findNodes(file, ast.children, ast.is.IsObjectLiteralExpression);
+  assert.equal(objects.length, 6);
+  for (const [index, literal] of objects.entries()) {
+    const [first, sibling] = ast.children(literal);
+    assert.ok(first && sibling);
+    const read = ast.as.AsPropertyAssignment(first)?.Initializer ?? ast.name(first);
+    const independent = ast.as.AsPropertyAssignment(sibling)?.Initializer;
+    assert.ok(read && independent);
+    const request = { kind: "expression", node: read } as const;
+    const stop = { index };
+    const refused = checker.acquireSourceType(request, () => stop);
+    assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+    const answer = checker.acquireSourceType(request, () => null);
+    assert.ok(answer.kind === "complete");
+    assert.equal(typeShape.isError(answer.value.type), index < 2);
+    const failure = original[index];
+    assert.equal(answer.value.causes.length, Number(failure !== undefined));
+    assert.equal(answer.value.causes[0] === failure, true);
+    assert.equal(checker.getTypeAtLocation(read)?.causes[0] === failure, true);
+    assert.deepEqual(checker.getTypeAtLocation(independent)?.causes, []);
+    const container = checker.getTypeAtLocation(literal);
+    assert.equal(container?.causes[0] === (index < 2 ? failure : undefined), true);
+  }
+});
+
+for (const checkers of [1, 4]) test(`a failed property type borrows the original annotation across member reads with ${checkers} checkers`, () => {
+  const declarations = "export interface Model { required:MissingFirst; optional?:MissingSecond; good?:string; }";
+  const main = `import type {Model} from "./model.js";
+    declare const model:Model;
+    model.required; model.optional; model["required"]; model["optional"]; model.required.more; model.optional["more"]; model.good;`;
+  const files = { "/properties/core.d.ts": testCoreDeclarations, "/properties/model.ts": declarations, "/properties/main.ts": main };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/properties", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile("/properties/main.ts");
+  const model = checked.getSourceFile("/properties/model.ts");
+  assert.ok(file && model);
+  const { checker, typeShape, ast } = checked.getSourceFileQueries(file);
+  const diagnostics = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(diagnostics.map(row => [row.file === model, row.code, Diagnostic_Pos(row)]),
+    [[true, 2304, declarations.indexOf("MissingFirst")], [true, 2304, declarations.indexOf("MissingSecond")]]);
+  const statements = findNodes(file, ast.children, ast.is.IsExpressionStatement);
+  const expected = [diagnostics[0], diagnostics[1], diagnostics[0], diagnostics[1], diagnostics[0], diagnostics[1], undefined];
+  assert.equal(statements.length, expected.length);
+  for (const [index, statement] of statements.entries()) {
+    const node = Node_Expression(statement);
+    const stop = { index };
+    const cut = checker.acquireSourceType({ kind: "expression", node }, () => stop);
+    assert.equal(cut.kind === "refused" && cut.stop === stop, true);
+    const answer = checker.acquireSourceType({ kind: "expression", node }, () => null);
+    assert.ok(answer.kind === "complete");
+    assert.equal(typeShape.isError(answer.value.type), index === 1 || index === 3 || index === 4 || index === 5);
+    assert.equal(answer.value.causes.length, Number(expected[index] !== undefined), `statement ${index}`);
+    assert.equal(answer.value.causes[0] === expected[index], true);
+  }
+});
+
+for (const checkers of [1, 4]) test(`inaccessible members retain the issuing diagnostic as well as the recovery type with ${checkers} checkers`, () => {
+  const fileName = "/access/main.ts";
+  const text = `class Cell {
+    private hidden():boolean {return false;}
+    protected value:boolean=true;
+    read():boolean {this.hidden(); return this.value;}
+  }
+  function outside(cell:Cell):boolean {cell.hidden(); return cell.value;}
+  function filtered(cell:Cell):boolean {
+    // @ts-expect-error
+    return cell.value;
+  }`;
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/access", includeBundledLibraries: false,
+    files: { "/access/core.d.ts": testCoreDeclarations, [fileName]: text },
+    compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker, typeShape } = checked.getSourceFileQueries(file);
+  const accesses = findNodes(file, ast.children, ast.is.IsPropertyAccessExpression);
+  const originals = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(originals.map(row => row.code), [2341, 2445]);
+  assert.equal(accesses.length, 5);
+  for (const [index, node] of accesses.entries()) {
+    const expected = index === 2 || index === 3 ? originals[index - 2] : undefined;
+    const stop = { resource: "access" };
+    const refused = checker.acquireSourceType({ kind: "expression", node }, () => stop);
+    assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+    const result = checker.acquireSourceType({ kind: "expression", node }, () => null);
+    assert.ok(result.kind === "complete");
+    assert.equal(typeShape.isError(result.value.type), false);
+    assert.equal(result.value.causes.length, Number(expected !== undefined), `access ${index}`);
+    assert.equal(result.value.causes[0] === expected, true);
+    assert.equal(checker.getTypeAtLocation(node)?.causes[0] === expected, true);
+  }
+});
+
+for (const checkers of [1, 4]) test(`member and invocation diagnostics belong to the operation, not its operand, with ${checkers} checkers`, () => {
+  const fileName = "/recovered/main.ts";
+  const text = `interface Cell { readonly value:boolean }
+    function run(cell:Cell, other:Cell|undefined, fn:(()=>boolean)|undefined) {
+      cell.value;
+      cell.value = false;
+      cell["value"] = false;
+      other!.value;
+      other.value;
+      other["value"];
+      fn!();
+      fn();
+      // @ts-expect-error
+      fn();
+      if (other !== undefined) other.value;
+    }`;
+  const files = { "/recovered/core.d.ts": testCoreDeclarations, [fileName]: text,
+    "/recovered/second.ts": "export const second=true;", "/recovered/third.ts": "export const third=true;" };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/recovered", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker } = checked.getSourceFileQueries(file);
+  const operations = findNodes(file, ast.children, node => ast.is.IsPropertyAccessExpression(node)
+    || ast.is.IsElementAccessExpression(node) || ast.is.IsCallExpression(node));
+  const members = () => checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  const originals = members();
+  assert.deepEqual(originals.map(row => row.code), [2540, 2540, 18048, 18048, 2722]);
+  const expected = [undefined, originals[0], originals[1], undefined, originals[2], originals[3], undefined, originals[4], undefined, undefined];
+  assert.equal(operations.length, expected.length);
+  for (const [ordinal, operation] of operations.entries()) {
+    assert.ok(operation);
+    const stop = { refused: ordinal };
+    const blocked = checker.acquireSourceType({ kind: "expression", node: operation }, () => stop);
+    assert.equal(blocked.kind === "refused" && blocked.stop === stop, true);
+    const acquired = checker.acquireSourceType({ kind: "expression", node: operation }, () => null);
+    assert.ok(acquired.kind === "complete");
+    assert.equal(acquired.value.causes.length, Number(expected[ordinal] !== undefined), `operation ${ordinal}`);
+    assert.equal(acquired.value.causes[0] === expected[ordinal], true, `original at ${ordinal}`);
+    assert.equal(checker.getTypeAtLocation(Node_Expression(operation))?.causes.length, 0);
+    const warm = checker.getTypeAtLocation(operation);
+    assert.equal(warm?.type === acquired.value.type && warm.causes[0] === expected[ordinal], true);
+  }
+  const after = members();
+  assert.equal(after.length === originals.length && after.every((row, index) => row === originals[index]), true);
+});
+
+test("a failed fixed tuple index owns the original report, not the valid peer or the receiver", () => {
+  const fileName = "/tuple/main.ts";
+  const text = `function read(pair:readonly [boolean,boolean]) {
+    pair[0]=true;
+    pair[1];
+    pair[2];
+    // @ts-expect-error
+    pair[2];
+  }`;
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/tuple", includeBundledLibraries: false,
+    files: { "/tuple/core.d.ts": testCoreDeclarations, [fileName]: text }, compilerOptions: { ...testNoLibCompilerOptions, strict: true } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile(fileName);
+  assert.ok(file);
+  const { ast, checker } = checked.getSourceFileQueries(file);
+  const originals = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(originals.map(row => row.code), [2540, 2493]);
+  const nodes = findNodes(file, ast.children, ast.is.IsElementAccessExpression);
+  assert.equal(nodes.length, 4);
+  for (const [index, node] of nodes.entries()) {
+    const expected = index === 0 ? originals[0] : index === 2 ? originals[1] : undefined;
+    const read = checker.acquireSourceType({ kind: "expression", node }, () => null);
+    assert.ok(read.kind === "complete");
+    assert.equal(read.value.causes.length, Number(expected !== undefined));
+    assert.equal(read.value.causes[0] === expected, true);
+    const receiver = Node_Expression(node);
+    assert.ok(receiver);
+    assert.equal(checker.getTypeAtLocation(receiver)?.causes.length, 0);
+  }
+});
+
 test("heritage annotations retain their exact native base-check errors, not the fallback type", () => {
   const fileName = "/heritage/source.ts";
   const text = "class Good {}\nclass Valid extends Good {}\nclass Unresolved extends Missing {}\n" +
@@ -467,6 +702,7 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
     "/indexed/core.d.ts": testCoreDeclarations,
     "/indexed/padding.ts": "export type Padding = 1;",
     "/indexed/more.ts": "export type More = 2;",
+    "/indexed/carriers.ts": "export type First = number; export type Second = number;",
     "/indexed/forward.ts": 'import type { Joined } from "./main.js"; export type Alias = Joined; export type Wrap = ((Alias));',
     "/indexed/main.ts": "export type Large = { left: 9007199254740993; right: 9007199254740992 }['left'];"
       + " export type Side = { left: 9007199254740993; right: 9007199254740992 }['right'];"
@@ -478,7 +714,9 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
       + " export type Three = { first: 0; second: 1; third: 2 }['third' | 'first' | 'second'];"
       + " export type Partial = { left: 1; right?: 2 }['left' | 'right'];"
       + " export type Missing = { left: 1; right: 2 }['left' | 'missing'];"
-      + " export type Open<Keys> = { left: 1; right: 2 }[Keys];",
+      + " export type Open<Keys> = { left: 1; right: 2 }[Keys];"
+      + ' import type { First, Second } from "./carriers.js";'
+      + " export interface Required { first: First; second: Second; firstRead: Required['first']; secondRead: Required['second']; }",
   };
   const session = createCompilerSessionFromFiles({ currentDirectory: "/indexed", files, rootFiles: Object.keys(files),
     includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
@@ -500,11 +738,15 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
   const left = property(annotations[0], 0);
   const right = property(annotations[1], 1);
   assert.equal(large.type === side.type && large.type === joined.type, true, "the native result alone cannot distinguish those sources");
-  assert.equal(left !== undefined && large.typeSource === left, true);
-  assert.equal(right !== undefined && side.typeSource === right, true);
+  for (const [answer, annotation, source] of [[large, annotations[0], left], [side, annotations[1], right]] as const) {
+    assert.ok(source && answer.indexedRead?.kind === "indexed-read");
+    assert.equal(answer.typeSource, undefined);
+    assert.equal(answer.indexedRead.annotation === annotation && answer.indexedRead.properties.length === 1
+      && answer.indexedRead.properties[0] === source && checker.getTypeFromTypeNode(annotation)?.indexedRead === answer.indexedRead, true);
+  }
   assert.equal(otherJoined.type === joined.type, true);
   for (const other of [joined, otherJoined, three, optional, tuple, pattern]) assert.equal(other.typeSource, undefined);
-  for (const other of [large, side, optional, tuple, pattern, partial, missing, open]) assert.equal(other.indexedRead, undefined);
+  for (const other of [optional, tuple, pattern, partial, missing, open]) assert.equal(other.indexedRead, undefined);
   for (const [answer, ordinal, names] of [
     [joined, 2, ["left", "right"]], [otherJoined, 8, ["left", "right"]], [three, 9, ["first", "second", "third"]],
   ] as const) {
@@ -545,7 +787,18 @@ for (const checkers of [1, 4]) test(`closed indexed annotations retain only thei
     assert.ok(answer);
     assert.equal(answer.indexedRead === joined.indexedRead && answer.causes.length === 0, true);
   }
-  assert.equal(indirect.typeSource === annotations[6] && indirect.type === fraction.type, true);
+  const borrowed = property(annotations[7], 0);
+  assert.ok(borrowed && indirect.indexedRead?.kind === "indexed-read");
+  assert.equal(indirect.indexedRead.properties.length === 1 && indirect.indexedRead.properties[0] === borrowed
+    && checker.getTypeFromTypeNode(borrowed)?.typeSource === annotations[6] && indirect.type === fraction.type, true);
+  const [firstProperty, secondProperty, firstRead, secondRead] =
+    findNodes(file, ast.children, ast.is.IsInterfaceDeclaration).flatMap(owner => findNodes(owner, ast.children, ast.is.IsPropertySignatureDeclaration));
+  const first = checker.getTypeFromTypeNode(Node_Type(firstRead));
+  const second = checker.getTypeFromTypeNode(Node_Type(secondRead));
+  assert.ok(first?.indexedRead?.kind === "indexed-read" && second?.indexedRead?.kind === "indexed-read");
+  assert.equal(first.type === second.type && first.indexedRead !== second.indexedRead, true);
+  for (const [row, original] of [[first.indexedRead, firstProperty], [second.indexedRead, secondProperty]] as const)
+    assert.equal(row.properties.length === 1 && row.properties[0] === Node_Type(original), true);
 });
 
 for (const checkers of [1, 4]) test(`structural inventories carry only their actual required property sources with ${checkers} checkers`, () => {
@@ -847,10 +1100,62 @@ for (const checkers of [1, 4]) test(`an ordinary call on a failed callee keeps t
   assert.equal(typeShape.isError(suppressed.type) && suppressed.causes[0] === undefined, true);
   const after = members();
   assert.equal(after.length === before.length && after.every((member, index) => member === before[index]), true);
-  assert.equal(checker.getTypeAtLocation(nullable)?.causes[0], undefined);
+  const recovered = checker.getTypeAtLocation(nullable);
+  const cannotInvoke = before.find(row => row.code === 2722);
+  assert.ok(cannotInvoke);
+  assert.equal(recovered !== undefined && !typeShape.isError(recovered.type)
+    && recovered.causes.length === 1 && recovered.causes[0] === cannotInvoke, true);
+  assert.equal(checker.getResolvedCallInfo(nullable)?.kind, "applicable");
+  assert.equal(checker.getTypeAtLocation(Node_Expression(nullable))?.causes.length, 0);
   assert.equal(checker.getTypeAtLocation(rejected)?.causes[0], undefined);
   assert.equal(checker.getResolvedCallInfo(rejected)?.kind, "conditional-candidates");
   assert.equal(checker.getResolvedCallInfo(healthy)?.kind, "applicable");
+});
+
+for (const checkers of [1, 4]) test(`a failed construction retains its own checker error on ${checkers} checkers`, () => {
+  const files = { "/answers/core.d.ts": testCoreDeclarations + "\ninterface Promise<T> { readonly item:T; }",
+    "/answers/main.ts": `abstract class AbstractBox {} class Hidden { private constructor() {} }
+      class Box { constructor(flag:boolean) {} }
+      export function check(flag:boolean) {
+        new Promise<void>(); new Missing(); new flag(); new AbstractBox(); new Hidden();
+        new Box(1); new Box(true);
+        // @ts-expect-error
+        new flag();
+      }`,
+    "/answers/other.ts": "export const other=true;", "/answers/third.ts": "export const third=true;" };
+  const session = createCompilerSessionFromFiles({ currentDirectory: "/answers", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, checkers } });
+  const checked = session.checkSource();
+  const file = checked.getSourceFile("/answers/main.ts");
+  assert.ok(file);
+  const { ast, checker, typeShape } = checked.getSourceFileQueries(file);
+  const constructions = findNodes(file, ast.children, ast.is.IsNewExpression);
+  const members = () => session.getDiagnostics("all").flatMap(root => {
+    assert.ok(root);
+    return getDiagnosticRunMembers(root);
+  });
+  const before = members();
+  assert.equal(constructions.length, 8);
+  for (const [position, code] of [2585, 2304, 2351, 2511, 2673].entries()) {
+    const node = constructions[position];
+    const original = before.find(row => row.code === code);
+    assert.ok(node && original);
+    const request = { kind: "expression", node } as const;
+    const answer = checker.acquireSourceType(request, () => null);
+    if (answer.kind !== "complete") assert.fail(`Expected the original TS${code}`);
+    assert.equal(typeShape.isError(answer.value.type), true, `TS${code}`);
+    assert.equal(answer.value.causes.length === 1 && answer.value.causes[0] === original, true, `TS${code}`);
+    assert.equal(checker.acquireResolvedCall(node, () => null).kind, "unavailable");
+    const stop = { kind: "test-stop" };
+    const refused = checker.acquireSourceType(request, () => stop);
+    assert.equal(refused.kind === "refused" && refused.stop === stop, true);
+    assert.equal(checker.getTypeAtLocation(node)?.causes[0] === original, true);
+  }
+  assert.equal(checker.getResolvedCallInfo(constructions[5])?.kind, "conditional-candidates");
+  assert.equal(checker.getResolvedCallInfo(constructions[6])?.kind, "applicable");
+  assert.equal(checker.getTypeAtLocation(constructions[7])?.causes.length, 0);
+  const after = members();
+  assert.equal(after.length === before.length && after.every((row, position) => row === before[position]), true);
 });
 
 for (const checkers of [1, 4]) test(`a rejected callee type retains its own call diagnostic on ${checkers} checkers`, () => {

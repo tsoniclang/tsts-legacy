@@ -138,7 +138,8 @@ export type {
   ResolvedAliasStep,
   ResolvedAliasTarget,
   ResolvedSourceCallInfo,
-  ResolvedSourceCallableCompletionInfo,
+  ResolvedSourceAsyncFunctionInfo,
+  ResolvedSourceAwaitInfo,
   ResolvedSourceElementAccessInfo,
   ResolvedSourceFlowCondition,
   ResolvedSourceFlowConditionInfo,
@@ -173,6 +174,7 @@ export { createCompilerSession, createCompilerSessionFromFiles, createCompilerSe
 export type { CompilerDiagnosticKind, CompilerSession, CompilerSessionOptions, InMemoryCompilerSessionOptions } from "./services/compiler-session.js";
 export type { NativeCheckerAdmission } from "./internal/checker/resource-admission.js";
 export type {
+  CompletedRestTupleUnion,
   CompletedTupleFormal,
   StructuredTypeInventory,
   TypeConditionalComponents,
@@ -275,7 +277,7 @@ export type {
 } from "./internal/checker/types.js";
 export { readOriginalSignature } from "./internal/checker/original-signature-evidence.js";
 export { hasDeclaredIndexReadEvidence } from "./internal/checker/checker/source-type-answers.js";
-export { ContextFlagsSkipBindingPatterns, TypeFlagsConditional, TypeFlagsEnumLike, TypeFlagsIndexedAccess, TypeFlagsUniqueESSymbol } from "./internal/checker/types.js";
+export { ContextFlagsSkipBindingPatterns, TypeFlagsConditional, TypeFlagsEnumLike, TypeFlagsIndexedAccess, TypeFlagsSubstitution, TypeFlagsUniqueESSymbol } from "./internal/checker/types.js";
 export { prepareSourceImports } from "./services/compiler-session.js";
 export type { PreparedImportDiagnostic, SourceImportPreparation, SourceImportPreparationInput } from "./services/compiler-session.js";
 export type {

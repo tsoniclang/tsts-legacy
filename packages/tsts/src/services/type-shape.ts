@@ -2,9 +2,9 @@ import type { GoPtr } from "../go/compat.js";
 import { readObjectPropertyInfo, readTypeIndexInfo, readTypePropertyInfo, readTypePropertyHeader } from "./type-members.js";
 import { readTypeIndexedAccessComponents, selectTypeIndexedAccess } from "./type-indexed-access.js";
 import type { TypeIndexedAccessComponents, TypeIndexedAccessSelection } from "./type-indexed-access.js";
-import { readTypeKeyOfComponents, readTypeSubstitutionComponents, readTypeTemplateLiteralComponents } from "./type-dependent-operands.js";
+import { isNoInferApplication, readTypeKeyOfComponents, readTypeSubstitutionComponents, readTypeTemplateLiteralComponents } from "./type-dependent-operands.js";
 import type { TypeKeyOfComponents, TypeSubstitutionComponents, TypeTemplateLiteralComponents } from "./type-dependent-operands.js";
-import { readCompletedTupleFormal, type CompletedTupleFormal } from "./signature-formal-evidence.js";
+import { readCompletedRestTupleUnion, readCompletedTupleFormal, type CompletedRestTupleUnion, type CompletedTupleFormal } from "./signature-formal-evidence.js";
 import { readConditionalApplication, readDeferredTypeAliasApplication, readTypeAliasApplication, resolveTypeAliasApplication,
   type RetainedTypeAliasApplication, type TypeAliasApplicationInfo } from "./type-applications.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
@@ -37,6 +37,7 @@ import {
   Checker_GetExpandedParameters,
   Checker_GetIndexInfosOfType,
   Checker_GetReturnTypeOfSignature,
+  Checker_GetTypeFromTypeNode,
   Checker_GetSignaturesOfType,
   Checker_GetTypeArguments,
   Checker_GetWidenedType,
@@ -112,7 +113,7 @@ import {
 } from "../internal/checker/types.js";
 import type { Signature, Type } from "../internal/checker/types.js";
 
-export type { CompletedTupleFormal } from "./signature-formal-evidence.js";
+export type { CompletedRestTupleUnion, CompletedTupleFormal } from "./signature-formal-evidence.js";
 
 export interface TypeIndexInfo {
   readonly keyType: GoPtr<Type>;
@@ -153,6 +154,7 @@ export interface TypeConditionalComponents {
 }
 
 export interface TypeMappedPropertyInfo {
+  readonly valueSource?: Node;
   readonly keyType: GoPtr<Type>;
   readonly syntheticOrigin: GoPtr<Symbol>;
   readonly declaration: GoPtr<Node>;
@@ -315,6 +317,7 @@ export interface TypeShapeQueries {
   readonly getInstantiatedBaseTypes: (type: GoPtr<Type>) => readonly Type[] | undefined;
   readonly getKeyOfComponents: (type: GoPtr<Type>) => TypeKeyOfComponents | undefined;
   readonly getSubstitutionComponents: (type: GoPtr<Type>) => TypeSubstitutionComponents | undefined;
+  readonly isNoInferApplication: (annotation: Node, selected: Type) => boolean;
   readonly getTemplateLiteralComponents: (type: GoPtr<Type>) => TypeTemplateLiteralComponents | undefined;
   readonly getTupleInfo: (type: GoPtr<Type>) => TypeTupleInfo | undefined;
   readonly getObjectPropertyInfo: (type: GoPtr<Type>, name: string) => TypePropertyInfo | null | undefined;
@@ -332,6 +335,8 @@ export interface TypeShapeQueries {
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<readonly TypeSignatureParameterInfo[], Stop>;
   readonly acquireCompletedTupleFormal: <Stop extends object>(signature: Signature, ordinal: number, selected: Type,
     admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<CompletedTupleFormal, Stop>;
+  readonly acquireCompletedRestTupleUnion: <Stop extends object>(signature: Signature, ordinal: number, selected: Type,
+    admit: NativeCheckerAdmission<Stop>) => NativeCheckerResult<CompletedRestTupleUnion, Stop>;
   readonly getSignatureThisParameterInfo: (
     signature: GoPtr<Signature>,
   ) => TypeSignatureThisParameterInfo | undefined;
@@ -365,6 +370,10 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
     if (result.kind !== "complete") return result;
     return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
   };
+  const acquireFormalEvidence = <Value, Stop extends object>(signature: Signature, ordinal: number, selected: Type,
+    admit: NativeCheckerAdmission<Stop>, read: (checker: Checker, signature: Signature, ordinal: number, selected: Type) => Value | undefined):
+    NativeCheckerResult<Value, Stop> => !Number.isSafeInteger(ordinal) || ordinal < 0 || selected.checker?.id !== signature.checkerId
+      ? { kind: "unavailable" } : acquireTypeEvidence(selected, admit, owner => read(owner, signature, ordinal, selected));
   const queries: TypeShapeQueries = {
     acquireNativeArrayType: (type, admit) => acquireTypeEvidence(type, admit, readNativeArrayType),
     typeToString: (type) => withCheckerForType(program, type, defaultOptions, (checker) => Checker_TypeToString(checker, type)) ?? "",
@@ -493,6 +502,8 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
       program, defaultOptions.sourceFile, type?.checker, defaultOptions.context ?? Background(),
       checker => readTypeSubstitutionComponents(checker, type),
     ),
+    isNoInferApplication: (annotation, selected) => withOwnedChecker(program, defaultOptions.sourceFile,
+      selected.checker, defaultOptions.context ?? Background(), checker => isNoInferApplication(checker, annotation, selected)) === true,
     getTemplateLiteralComponents: (type) => withOwnedChecker(
       program, defaultOptions.sourceFile, type?.checker, defaultOptions.context ?? Background(),
       checker => readTypeTemplateLiteralComponents(checker, type),
@@ -539,14 +550,10 @@ export function createTypeShapeQueries(program: GoPtr<Program>, defaultOptions: 
       withCheckerById(program, defaultOptions.sourceFile, signature.checkerId, defaultOptions.context ?? Background(), checker =>
         acquireLeasedChecker(checker, WithCheckerLifetime(defaultOptions.context ?? Background(), CheckerLifetimeAPI), admit,
           () => getTypeSignatureParameterInfos(checker, signature))) ?? { kind: "unavailable" },
-    acquireCompletedTupleFormal: (signature, ordinal, selected, admit) => {
-      if (!Number.isSafeInteger(ordinal) || ordinal < 0 || selected.checker?.id !== signature.checkerId)
-        return { kind: "unavailable" };
-      const result = withOwnedCheckerAcquisition(program, defaultOptions.sourceFile, selected.checker,
-        defaultOptions.context ?? Background(), admit, owner => readCompletedTupleFormal(owner, signature, ordinal, selected));
-      if (result.kind !== "complete") return result;
-      return result.value === undefined ? { kind: "unavailable" } : { kind: "complete", value: result.value };
-    },
+    acquireCompletedTupleFormal: (signature, ordinal, selected, admit) =>
+      acquireFormalEvidence(signature, ordinal, selected, admit, readCompletedTupleFormal),
+    acquireCompletedRestTupleUnion: (signature, ordinal, selected, admit) =>
+      acquireFormalEvidence(signature, ordinal, selected, admit, readCompletedRestTupleUnion),
     getSignatureThisParameterInfo: (signature) => withCheckerForSignature(
       program,
       signature,
@@ -634,7 +641,7 @@ function interfaceDeclarations(checker: Checker, target: Type): readonly [Node, 
   return fragments === undefined ? undefined : Object.freeze(fragments);
 }
 
-function completedTypeArgument(checker: Checker, type: Type, parameter: Type): GoPtr<Type> {
+export function completedTypeArgument(checker: Checker, type: Type, parameter: Type): GoPtr<Type> {
   admitNativeChecker(checker, "work");
   if (!hasFlags(type, TypeFlagsObject) || (type.objectFlags & ObjectFlagsReference) === 0) return undefined;
   const target = Type_Target(type);
@@ -936,9 +943,18 @@ function getTypeSignatureParameterInfos(
       : unexpandedRest || (parameter.CheckFlags & CheckFlagsRestParameter) !== 0
         ? "rest"
         : "required";
-    const typeSource = owner !== undefined && declaration?.Parent === owner && parameterKind === "required"
-      && !tupleExpanded && !unexpandedRest && signature.parameters[index] === parameter && Node_Symbol(declaration) === parameter
-      ? completedAnnotationSource(checker, Node_Type(declaration), type) : undefined;
+    let typeSource: Node | undefined;
+    if (parameterKind === "required" && declaration !== undefined) {
+      if (tupleElement?.declaration === declaration && tupleElement.type === type) {
+        admitNativeChecker(checker, "work");
+        const annotation = Node_Type(declaration);
+        if (annotation !== undefined && type !== checker.errorType && Checker_GetTypeFromTypeNode(checker, annotation) === type)
+          typeSource = annotation;
+      } else if (owner !== undefined && declaration.Parent === owner && !tupleExpanded && !unexpandedRest &&
+        signature.parameters[index] === parameter && Node_Symbol(declaration) === parameter) {
+        typeSource = completedAnnotationSource(checker, Node_Type(declaration), type);
+      }
+    }
     admitNativeChecker(checker, "retained", 2);
     rows.push(Object.freeze({
       sourceSymbol,
