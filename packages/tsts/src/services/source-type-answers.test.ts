@@ -18,6 +18,45 @@ import { Node_Arguments, Node_Expression, Node_Type, SourceFile_Text } from "../
 import { LinkStore_TryGet } from "../internal/core/linkstore.js";
 import { Diagnostic_End, Diagnostic_Pos, type Diagnostic } from "../internal/ast/diagnostic.js";
 
+for (const checkers of [1, 4]) test(`private names retain their own original failed access with ${checkers} checkers`, () => {
+  const name = "/private/main.ts";
+  const source = `
+    class Base {
+      #value = "base";
+      read(peer: Base): string {
+        class Nested {
+          #value = "nested";
+          wrong(input: Base): string { return input.#value; }
+        }
+        return peer.#value;
+      }
+    }
+    export function outside(input: Base): string { return input.#value; }
+  `;
+  const files = { "/private/core.d.ts": testCoreDeclarations, [name]: source };
+  const checked = createCompilerSessionFromFiles({ currentDirectory: "/private", files, rootFiles: Object.keys(files),
+    includeBundledLibraries: false, compilerOptions: { ...testNoLibCompilerOptions, strict: true, target: "esnext", checkers } }).checkSource();
+  const file = checked.getSourceFile(name);
+  assert.ok(file);
+  const { ast, checker } = checked.getSourceFileQueries(file);
+  const accesses = findNodes(file, ast.children, ast.is.IsPropertyAccessExpression);
+  assert.equal(accesses.length, 3);
+  const original = checked.diagnostics.flatMap(root => { assert.ok(root); return getDiagnosticRunMembers(root); });
+  assert.deepEqual(original.map(row => row.code), [18014, 18013]);
+  assert.equal(original[0]?.relatedInformation?.length, 2);
+  for (const [index, access] of accesses.entries()) {
+    const request = { kind: "expression", node: access } as const;
+    const stop = { index };
+    const cut = checker.acquireSourceType(request, () => stop);
+    assert.equal(cut.kind === "refused" && cut.stop === stop, true);
+    const answer = checker.acquireSourceType(request, () => null);
+    assert.ok(answer.kind === "complete");
+    const expected = index === 1 ? undefined : original[index === 0 ? 0 : 1];
+    assert.equal(answer.value.causes.length, Number(expected !== undefined));
+    assert.equal(answer.value.causes[0] === expected, true);
+  }
+});
+
 for (const checkers of [1, 4]) test(`object value uses retain only their original source failures on ${checkers} checkers`, () => {
   const fileName = "/objects/main.ts";
   const source = `type Item = {count:number; label:boolean};
