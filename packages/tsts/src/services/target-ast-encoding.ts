@@ -3,7 +3,7 @@ import type { FileReference, SourceFile } from "../internal/ast/ast.js";
 import { AsSourceFile } from "../internal/ast/ast.js";
 import type { Node, NodeList } from "../internal/ast/spine.js";
 import {
-  NewNodeFactory,
+  NodeList_HasTrailingComma,
   Node_End,
   NodeList_End,
   NodeList_Pos,
@@ -15,20 +15,7 @@ import {
   TargetAstNodeDataString,
   targetAstNodeEncoding,
 } from "../internal/ast/generated/encoder.js";
-import type {
-  TargetAstEncodedChild,
-  TargetAstNodeEncoding,
-} from "../internal/ast/generated/encoder.js";
-import {
-  NewIdentifier,
-  NewKeywordTypeNode,
-} from "../internal/ast/generated/factory.js";
-import {
-  KindPropertyAssignment,
-  KindPropertySignature,
-  KindShorthandPropertyAssignment,
-  KindUnknownKeyword,
-} from "../internal/ast/generated/kinds.js";
+import type { TargetAstNodeEncoding } from "../internal/ast/generated/encoder.js";
 import {
   HEADER_OFFSET_EXTENDED_DATA,
   HEADER_OFFSET_METADATA,
@@ -88,8 +75,6 @@ class TargetAstEncoder {
   readonly #structured: number[] = [];
   readonly #nodeValues = new Array<number>(NODE_LEN / 4).fill(0);
   readonly #active = new Set<Node>();
-  readonly #unknownType: Node;
-  readonly #undefinedExpression: Node;
   #nodeCount = 0;
   #parentIndex = 0;
   #previousIndex = 0;
@@ -98,15 +83,6 @@ class TargetAstEncoder {
     this.#budget = new TargetAstResourceBudget(limits);
     this.#budget.reserveNodeRows(1);
     this.#strings = new StringTable(this.#budget);
-    const factory = NewNodeFactory({});
-    this.#unknownType = requiredProtocolNode(
-      NewKeywordTypeNode(factory, KindUnknownKeyword),
-      "property-assignment type completion",
-    );
-    this.#undefinedExpression = requiredProtocolNode(
-      NewIdentifier(factory, "undefined"),
-      "property-signature initializer completion",
-    );
   }
 
   encode(sourceFile: SourceFile): Uint8Array {
@@ -114,11 +90,11 @@ class TargetAstEncoder {
     if (root === undefined) {
       throw new TargetAstEncodingError("target source file has no root node");
     }
-    const encoding = this.#encoding(root);
+    const encoding = targetAstNodeEncoding(root);
     this.#budget.requireDepth(1);
     this.#budget.reserveNodeRows(1);
     this.#nodeCount = 1;
-    this.#appendNodeRow(root, 0, this.#nodeData(root, encoding));
+    this.#appendNodeRow(root, encoding.wireKind, 0, this.#nodeData(root, encoding));
     this.#parentIndex = 1;
     this.#previousIndex = 0;
     this.#active.add(root);
@@ -141,15 +117,11 @@ class TargetAstEncoder {
     this.#budget.reserveNodeRows(1);
     this.#active.add(node);
     try {
-      const encoding = this.#encoding(node);
+      const encoding = targetAstNodeEncoding(node);
       this.#nodeCount += 1;
       const current = this.#nodeCount;
       this.#linkPrevious(current);
-      this.#appendNodeRow(
-        node,
-        this.#parentIndex,
-        this.#nodeData(node, encoding),
-      );
+      this.#appendNodeRow(node, encoding.wireKind, this.#parentIndex, this.#nodeData(node, encoding));
       const savedParent = this.#parentIndex;
       this.#parentIndex = current;
       this.#previousIndex = 0;
@@ -178,7 +150,7 @@ class TargetAstEncoder {
       0,
       this.#parentIndex,
       nodes.length,
-      0,
+      list !== undefined && NodeList_HasTrailingComma(list) ? 1 : 0,
     );
     const savedParent = this.#parentIndex;
     this.#parentIndex = current;
@@ -251,27 +223,6 @@ class TargetAstEncoder {
     }
   }
 
-  #encoding(node: Node): TargetAstNodeEncoding {
-    const encoding = targetAstNodeEncoding(node);
-    switch (node.Kind) {
-      case KindPropertyAssignment:
-      case KindShorthandPropertyAssignment:
-        return withRequiredProtocolChild(
-          encoding,
-          "Type",
-          this.#unknownType,
-        );
-      case KindPropertySignature:
-        return withRequiredProtocolChild(
-          encoding,
-          "Initializer",
-          this.#undefinedExpression,
-        );
-      default:
-        return encoding;
-    }
-  }
-
   #appendExtended(
     node: Node,
     encoding: ReturnType<typeof targetAstNodeEncoding>,
@@ -327,9 +278,10 @@ class TargetAstEncoder {
       source.LibReferenceDirectives,
       this.#budget,
     );
-    this.#budget.reserveExtendedWords(12);
+    this.#budget.reserveExtendedWords(20);
+    const textIndex = this.#strings.add(source.Text());
     this.#extended.push(
-      this.#strings.add(source.Text()),
+      textIndex,
       this.#strings.add(fileName),
       this.#strings.add(path),
       source.LanguageVariant,
@@ -341,13 +293,20 @@ class TargetAstEncoder {
       noStructuredData,
       noStructuredData,
       0,
+      0,
+      textIndex,
+      noStructuredData,
+      noStructuredData,
+      noStructuredData,
+      noStructuredData,
+      noStructuredData,
+      noStructuredData,
     );
   }
 
-  #appendNodeRow(node: Node, parent: number, data: number): void {
+  #appendNodeRow(node: Node, wireKind: number, parent: number, data: number): void {
     this.#nodeValues.push(
-      node.Kind,
-      encodedPosition(Node_Pos(node)),
+      wireKind, encodedPosition(Node_Pos(node)),
       encodedPosition(Node_End(node)),
       0,
       parent,
@@ -475,17 +434,9 @@ function appendArrayHeader(
   if (length <= 0x0f) {
     appendStructuredBytes(destination, budget, 0x90 | length);
   } else if (length <= 0xffff) {
-    appendStructuredBytes(destination, budget, 0xdc, length >>> 8, length);
+    appendSizedValue(destination, budget, 0xdc, length, 2);
   } else {
-    appendStructuredBytes(
-      destination,
-      budget,
-      0xdd,
-      length >>> 24,
-      length >>> 16,
-      length >>> 8,
-      length,
-    );
+    appendSizedValue(destination, budget, 0xdd, length, 4);
   }
 }
 
@@ -500,17 +451,9 @@ function appendMessagePackUint(
   } else if (value <= 0xff) {
     appendStructuredBytes(destination, budget, 0xcc, value);
   } else if (value <= 0xffff) {
-    appendStructuredBytes(destination, budget, 0xcd, value >>> 8, value);
+    appendSizedValue(destination, budget, 0xcd, value, 2);
   } else {
-    appendStructuredBytes(
-      destination,
-      budget,
-      0xce,
-      value >>> 24,
-      value >>> 16,
-      value >>> 8,
-      value,
-    );
+    appendSizedValue(destination, budget, 0xce, value, 4);
   }
 }
 
@@ -525,29 +468,28 @@ function appendMessagePackString(
     appendStructuredBytes(destination, budget, 0xa0 | bytes.length);
   } else if (bytes.length <= 0xff) {
     appendStructuredBytes(destination, budget, 0xd9, bytes.length);
-  }
-  else if (bytes.length <= 0xffff) {
-    appendStructuredBytes(
-      destination,
-      budget,
-      0xda,
-      bytes.length >>> 8,
-      bytes.length,
-    );
+  } else if (bytes.length <= 0xffff) {
+    appendSizedValue(destination, budget, 0xda, bytes.length, 2);
   } else {
-    appendStructuredBytes(
-      destination,
-      budget,
-      0xdb,
-      bytes.length >>> 24,
-      bytes.length >>> 16,
-      bytes.length >>> 8,
-      bytes.length,
-    );
+    appendSizedValue(destination, budget, 0xdb, bytes.length, 4);
   }
   budget.reserveStructuredBytes(bytes.length);
   for (const byte of bytes) {
     destination.push(byte);
+  }
+}
+
+function appendSizedValue(
+  destination: number[],
+  budget: TargetAstResourceBudget,
+  tag: number,
+  value: number,
+  width: 2 | 4,
+): void {
+  budget.reserveStructuredBytes(width + 1);
+  destination.push(tag);
+  for (let shift = 8 * (width - 1); shift >= 0; shift -= 8) {
+    destination.push((value >>> shift) & 0xff);
   }
 }
 
@@ -565,50 +507,6 @@ function appendStructuredBytes(
     }
     destination.push(byte);
   }
-}
-
-function withRequiredProtocolChild(
-  encoding: TargetAstNodeEncoding,
-  name: string,
-  node: Node,
-): TargetAstNodeEncoding {
-  let matches = 0;
-  const children = encoding.children.map((child): TargetAstEncodedChild => {
-    if (child.name !== name) {
-      return child;
-    }
-    matches += 1;
-    if (!child.required || child.raw || child.nodes !== undefined) {
-      throw new TargetAstEncodingError(
-        "target AST protocol completion does not own one required node",
-        undefined,
-        name,
-      );
-    }
-    return child.present ? child : {
-      ...child,
-      present: true,
-      node,
-    };
-  });
-  if (matches !== 1) {
-    throw new TargetAstEncodingError(
-      `target AST protocol completion found ${matches} '${name}' fields`,
-      undefined,
-      name,
-    );
-  }
-  return { ...encoding, children };
-}
-
-function requiredProtocolNode(
-  node: GoPtr<Node>,
-  subject: string,
-): Node {
-  if (node === undefined) {
-    throw new TargetAstEncodingError(`${subject} was not created`);
-  }
-  return node;
 }
 
 function childMask(

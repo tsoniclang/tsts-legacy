@@ -166,7 +166,7 @@ test("one named object property retains real native ownership without resolving 
             const prefix = expected.slice(0, limit).flatMap(name => ["admit", name]);
             if (!stopAfterRow && limit < native.length) {
               const stop = { limit };
-              const refused = acquired.value.read(limit, () => { events.push("admit"); return stop; });
+              const refused: NativeCheckerResult<TypePropertyHeader, typeof stop> = acquired.value.read(limit, () => { events.push("admit"); return stop; });
               assert.ok(refused.kind === "refused" && refused.stop === stop);
               prefix.push("admit");
             }

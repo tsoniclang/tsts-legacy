@@ -30,15 +30,8 @@ const GENERATED_DIR = "internal/stringutil/generated";
 const IDENTIFIER_PATH = `${TS_ROOT}/${GENERATED_DIR}/identifier_parts_generated.ts`;
 const CASE_PATH = `${TS_ROOT}/${GENERATED_DIR}/js_case_generated.ts`;
 
-// ── Data loading (async; mirrors the upstream loadCodePoints/loadMapping) ──
-
 async function loadCodePoints(property) {
-  const module = await import(`${PACKAGE}/${property}/code-points.js`);
-  return module.default;
-}
-
-async function loadMapping(property) {
-  const module = await import(`${PACKAGE}/${property}/code-points.js`);
+  const module = await import(`${PACKAGE}/${property}/code-points.mjs`);
   return module.default;
 }
 
@@ -76,9 +69,9 @@ function toRangeTable(codePoints) {
 }
 
 async function buildSpecialCasing() {
-  const lowerMappings = await loadMapping("Special_Casing/Lowercase");
-  const upperMappings = await loadMapping("Special_Casing/Uppercase");
-  const finalSigmaMappings = await loadMapping("Special_Casing/Lowercase--Final_Sigma");
+  const lowerMappings = await loadCodePoints("Special_Casing/Lowercase");
+  const upperMappings = await loadCodePoints("Special_Casing/Uppercase");
+  const finalSigmaMappings = await loadCodePoints("Special_Casing/Lowercase--Final_Sigma");
 
   const entries = [];
   const codePoints = new Set([...lowerMappings.keys(), ...upperMappings.keys()]);

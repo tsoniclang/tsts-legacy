@@ -84,11 +84,13 @@ function astFixtureConfig(root) {
   );
   writeFileSync(path.join(schemaDir, "nodeflags.go"), "package ast\n\ntype NodeFlags uint32\n\nconst (\n\tNodeFlagsNone NodeFlags = 0\n)\n");
   writeFileSync(path.join(schemaDir, "symbolflags.go"), "package ast\n\ntype SymbolFlags uint32\n\nconst (\n\tSymbolFlagsNone SymbolFlags = 0\n)\n");
-  writeFileSync(path.join(schemaDir, "protocol.ts"), "export const PROTOCOL_VERSION = 5;\n");
+  writeFileSync(path.join(schemaDir, "print.json"), readFileSync(path.join(schemaDir, "ast.json")));
+  writeFileSync(path.join(schemaDir, "protocol.ts"), "export const PROTOCOL_VERSION = 10;\n");
   return {
     tsRoot: rel(path.join(root, "src")),
     astSchemaDir: rel(schemaDir),
     astGeneratedDir: "internal/ast/generated",
+    astPrinterSchemaInput: rel(path.join(schemaDir, "print.json")),
     astProtocolInput: rel(path.join(schemaDir, "protocol.ts")),
     astSchemaInputs: [
       rel(path.join(schemaDir, "ast.json")),
@@ -178,12 +180,30 @@ test("ast-generator: a schema input content change makes committed output stale"
   }
 });
 
+test("ast-generator: print schema drift invalidates the encoder alone", () => {
+  const root = mkdtempSync(path.join(repoRoot, ".temp/porter-test-"));
+  try {
+    const config = astFixtureConfig(root);
+    writeAstGenerated(config, "rev-print");
+    const input = resolveRepo(config.astPrinterSchemaInput);
+    const schema = JSON.parse(readFileSync(input, "utf8"));
+    schema.kinds.elements.push("NewKeyword");
+    writeFileSync(input, JSON.stringify(schema));
+    assert.deepEqual(
+      buildAstGeneratedArtifactStatus(config, "rev-print").stale.map(entry => entry.path),
+      ["internal/ast/generated/encoder.ts"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("ast-generator: protocol input drift makes only the protocol artifact stale", () => {
   const root = mkdtempSync(path.join(repoRoot, ".temp/porter-test-"));
   try {
     const config = astFixtureConfig(root);
     writeAstGenerated(config, "rev-protocol-1");
-    writeFileSync(path.join(root, "schema/protocol.ts"), "export const PROTOCOL_VERSION = 6;\n");
+    writeFileSync(path.join(root, "schema/protocol.ts"), "export const PROTOCOL_VERSION = 11;\n");
     assert.deepEqual(
       buildAstGeneratedArtifactStatus(config, "rev-protocol-1").stale.map(({ path: stalePath }) => stalePath),
       ["internal/ast/generated/protocol.ts"],
@@ -260,6 +280,19 @@ test("ast-generator: target encoder is generated from every pinned concrete kind
     schema.nodeNames().flatMap((owner) => schema.kindTypesOf(owner).kindNames),
   );
   assert.equal(cases.length, concreteKinds.size);
+  const printSchema = new AstSchema(JSON.parse(readFileSync(resolveRepo(baseConfig.astPrinterSchemaInput), "utf8")));
+  const ordinals = new Map(printSchema.kindElementNames().map((name, index) => [name, index]));
+  const dispatches = new Map([...dispatch.matchAll(/^    case Kind(\w+):\n      (.*)$/gmu)]
+    .map(([, kind, branch]) => [kind, branch]));
+  for (const kind of concreteKinds) {
+    const branch = dispatches.get(kind);
+    const ordinal = ordinals.get(kind);
+    if (ordinal === undefined) {
+      assert.match(branch, /throw new globalThis\.Error/u, kind);
+    } else {
+      assert.ok(branch.endsWith(`, ${ordinal});`), kind);
+    }
+  }
   assert.match(encoder, /readonly list\?: GoPtr<NodeList>;/);
 });
 

@@ -11,6 +11,11 @@
   "largeFileSplitStatusOut": ".temp/porter/large-file-splits.json",
   "astSchemaDir": "packages/tsts/schema/tsgo",
   "astGeneratedDir": "internal/ast/generated",
+  "astPrinterSchemaInput": "packages/tsts/schema/tsgo/print/ast.json",
+  "printerSourceDigests": {
+    "packages/tsts/schema/tsgo/print/ast.json": "073c96acf708431c03680aa977769794502015edce68ecd5078ee2f694cc4628",
+    "packages/tsts/schema/tsgo/protocol.ts": "d7561495e70cc4ca02c2765d5fff65400407e4fdba29085e4fc413ae076855d5"
+  },
   "astProtocolInput": "packages/tsts/schema/tsgo/protocol.ts",
   "astSchemaInputs": [
     "packages/tsts/schema/tsgo/ast.json",
@@ -22,7 +27,6 @@
   "schemaSourceSyncChecks": [
     { "schema": "packages/tsts/schema/tsgo/ast.json", "source": "_scripts/ast.json" },
     { "schema": "packages/tsts/schema/tsgo/ast.schema.json", "source": "_scripts/ast.schema.json" },
-    { "schema": "packages/tsts/schema/tsgo/protocol.ts", "source": "_packages/native-preview/src/api/node/protocol.ts" },
     { "schema": "packages/tsts/schema/tsgo/nodeflags.go", "source": "internal/ast/nodeflags.go" },
     { "schema": "packages/tsts/schema/tsgo/symbolflags.go", "source": "internal/ast/symbolflags.go" }
   ],

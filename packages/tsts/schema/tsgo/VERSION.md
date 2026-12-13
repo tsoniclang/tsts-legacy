@@ -8,33 +8,20 @@ TSTS vendors the TS-Go AST schema as the exact frontend contract.
 | Commit | `c78d39e7075b4fc641b12b1f35d905c54cdc13ef` |
 | `ast.json` SHA-256 | `9259791a628105b1ed375a1a69f2002ad478f10e60ae68e01e5527e0fe619546` |
 | `ast.schema.json` SHA-256 | `c614df46892e8623fcb4ba9d2cbdc4da2537af140674776f3dbb78e96cdf16d2` |
-| `protocol.ts` SHA-256 | `02662b99b9e40190fc56b7210139175d043e369c59345b61fb5c5533bdd42830` |
 | `nodeflags.go` SHA-256 | `8be5737c5cfe5478fcef3f0b50847d7ca4045157a6d039ffaac658977a181dc2` |
 | `symbolflags.go` SHA-256 | `eb2c56aac8513ac676f48313eb5c3fa65ba90990474b7e873ff9ec6cdb35ebca` |
 
+## Print output
+
+The sole output contract is Microsoft/TypeScript `9cb19ed126c7a88004cb64ef52b2ecbf26f56b42`. The checker and target use the frontend AST above. The encoder consumes that AST directly and emits only the printer's current protocol. Source and wire kind ordinals and child slots are not interchangeable. Generate the dispatch by schema name and derive presence, order and requiredness from the print schema. Reject unrepresentable nodes; never invent missing children.
+
+| Input | Upstream | SHA-256 |
+| --- | --- | --- |
+| `print/ast.json` | `tools/scripts/tsc/ast.json` | `073c96acf708431c03680aa977769794502015edce68ecd5078ee2f694cc4628` |
+| `protocol.ts` | `packages/typescript/src/api/node/protocol.ts` | `d7561495e70cc4ca02c2765d5fff65400407e4fdba29085e4fc413ae076855d5` |
+
 ## Policy
 
-- Generated AST contract code must be derived from these files.
-- Schema drift is a hard failure.
-- Updating the schema requires updating this file, regenerating artifacts, and explaining the upstream TS-Go change.
-- The AST schema inputs must not be pinned on a separate track from the source
-  submodule. `porter:verify` compares every schema-directory copy that has a live
-  upstream counterpart against the checked-out source tree and fails on any
-  byte-level drift.
-
-## Pin bump — 2026-06-13
-
-Bumped the schema directory and the TS-Go source submodule together from
-`515d036f927aba8b468011098e2721335f0e2d00` (2026-04-24) to
-`c78d39e7075b4fc641b12b1f35d905c54cdc13ef` (2026-06-12), 285 upstream commits.
-
-Schema input drift across that range:
-
-- `ast.json` — changed (new AST node shapes / kinds).
-- `nodeflags.go` — changed (new node flags).
-- `symbolflags.go` — changed (symbol-merge exclusion masks now exclude accessor/
-  property cross-merges; this is the upstream behaviour the bump adopts).
-- `ast.schema.json`, `protocol.ts` — unchanged.
-
-Generated AST artifacts were regenerated from these inputs; the hand-ported
-`internal/ast/symbolflags.ts` was re-ported to the new masks as part of the bump.
+- Generate AST contract code from these inputs; schema drift is a hard failure.
+- Compare frontend inputs to the checked-out frontend source and printer inputs to their exact digests. Assembly compares printer inputs to the selected Microsoft checkout.
+- Update the contract, regenerate the affected artifacts and test real current printing together.

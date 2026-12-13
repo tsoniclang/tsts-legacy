@@ -16,7 +16,7 @@ const limits: TargetAstEncodingLimits = Object.freeze({
   maximumSingleStringBytes: 3,
   maximumExtendedWords: 2,
   maximumStructuredBytes: 2,
-  maximumEncodedBytes: 130,
+  maximumEncodedBytes: HEADER_SIZE + 2 * NODE_LEN + 2 * (8 + 2) + 2 * 4 + 2,
 });
 
 test("target AST resource budgets accept every exact finite boundary", () => {
@@ -27,7 +27,7 @@ test("target AST resource budgets accept every exact finite boundary", () => {
   budget.reserveString(2);
   budget.reserveExtendedWords(2);
   budget.reserveStructuredBytes(2);
-  budget.requireEncodedBytes(130);
+  budget.requireEncodedBytes(limits.maximumEncodedBytes);
 });
 
 test("default target AST node-row budget is finite at its exact boundary", () => {
@@ -55,7 +55,7 @@ test("target AST resource budgets reject each independent dimension", () => {
     ["per-string", (budget) => budget.reserveString(4)],
     ["extended-data", (budget) => budget.reserveExtendedWords(3)],
     ["structured-data", (budget) => budget.reserveStructuredBytes(3)],
-    ["encoded size", (budget) => budget.requireEncodedBytes(131)],
+    ["encoded size", (budget) => budget.requireEncodedBytes(limits.maximumEncodedBytes + 1)],
   ];
   for (const [subject, reserve] of cases) {
     assert.throws(

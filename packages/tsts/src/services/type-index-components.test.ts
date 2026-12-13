@@ -70,7 +70,7 @@ const value = numeric[1];
     assert.equal(Object.isFrozen(info.components), true);
     const variable = variables.find(node => source.ast.text(source.ast.name(node)) === name)!;
     const type = source.checker.getTypeAtLocation(source.ast.name(variable))?.type;
-    const keyNode = findNodes(file, source.ast.children, source.ast.is.IsNumericLiteral)[0];
+    const keyNode: ReturnType<typeof findNodes>[number] = findNodes(file, source.ast.children, source.ast.is.IsNumericLiteral)[0];
     assert.ok(keyNode !== undefined);
     const key = source.checker.getTypeAtLocation(keyNode)?.type;
     const selected = source.typeShape.selectIndexedAccess(type, key);

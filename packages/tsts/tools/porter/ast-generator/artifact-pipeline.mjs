@@ -80,7 +80,7 @@ const EMITTERS = [
   { file: "predicates.ts", emit: emitPredicates, model: true },
   { file: "casts.ts", emit: emitCasts, model: true },
   { file: "visitor.ts", emit: emitVisitor, model: true },
-  { file: "encoder.ts", emit: emitEncoder, model: true },
+  { file: "encoder.ts", emit: emitEncoder, model: true, printer: true },
   { file: "protocol.ts", emit: emitProtocol, model: false, protocol: true },
   { file: "index.ts", emit: emitIndex, model: false },
 ];
@@ -100,12 +100,13 @@ function schemaInputDigests(ac) {
 
 function emitterInputDigests(ac, emitter) {
   const inputs = schemaInputDigests(ac);
-  if (!emitter.protocol) return inputs;
+  if (!emitter.protocol && !emitter.printer) return inputs;
+  const path = emitter.protocol ? ac.protocolInput : ac.printerSchemaInput;
   return [
     ...inputs,
     {
-      path: ac.protocolInput,
-      contentHash: hashText(readFileSync(resolveRepo(ac.protocolInput), "utf8")),
+      path,
+      contentHash: hashText(readFileSync(resolveRepo(path), "utf8")),
     },
   ];
 }
@@ -131,7 +132,9 @@ export function buildAstGeneratedFiles(config, sourceRevision) {
   const files = new Map();
   for (const emitter of EMITTERS) {
     const relativePath = `${ac.generatedDir}/${emitter.file}`;
-    const body = emitter.model ? emitter.emit(model) : emitter.emit(schema);
+    const body = emitter.printer
+      ? emitter.emit(model, new AstSchema(schema.printerAst))
+      : emitter.emit(emitter.model ? model : schema);
     const header = generatedHeader(
       relativePath,
       body,
