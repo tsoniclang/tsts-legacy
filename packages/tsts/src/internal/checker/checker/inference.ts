@@ -13,12 +13,16 @@ import { InternalSymbolNameInstantiationExpression } from "../../ast/symbol.js";
 import { SymbolFlagsMethod, SymbolFlagsNone, SymbolFlagsPrototype, SymbolFlagsTypeLiteral } from "../../ast/symbolflags.js";
 import { Diagnostic_AddRelatedInfo, DiagnosticsCollection_Add, NewDiagnostic } from "../../ast/diagnostic.js";
 import { Filter, FindLastIndex, IfElse, Map, OrElse, Same, SameMap, Some } from "../../core/core.js";
+import { admitNativeChecker } from "../resource-admission.js";
 import { LinkStore_Get } from "../../core/linkstore.js";
 import { getDeclarationsOfKind, isNodeDescendantOf, IsTypeAny, NewDiagnosticForNode } from "../utilities.js";
 import { Checker_symbolToString, Checker_TypeToString } from "../printer.js";
 import { All_declarations_of_0_must_have_identical_constraints, Type_parameter_0_has_a_circular_constraint, Circularity_originates_in_type_at_this_location, Property_0_of_type_1_is_not_assignable_to_2_index_type_3, X_0_is_declared_here, X_infer_declarations_are_only_permitted_in_the_extends_clause_of_a_conditional_type, Type_0_has_no_signatures_for_which_the_type_argument_list_is_applicable } from "../../diagnostics/generated/messages.js";
 import { Checker_combineTypeMappers, prependTypeMapping, newTypeMapper, TypeMapper_Map } from "../mapper.js";
 import type { TypeMapper } from "../mapper.js";
+import type { ExtensionConditionalCapture } from "../../../extensions/conditional-type-evidence.js";
+import { Checker_isTypeIdenticalTo } from "../relater.js";
+import { Checker_getConditionalTypeWithCapture } from "./types.js";
 import { Checker_isMemberOfStringMapping, Checker_isTypeMatchedByTemplateLiteralType, getRecursionIdentity } from "../relater.js";
 import type { RecursionId } from "../relater.js";
 import {
@@ -111,6 +115,8 @@ import {
   intrinsicTypeKinds,
   getTypeInstantiationKey,
   getConditionalTypeKey,
+  instantiateConditionalArguments,
+  createConditionalMapper,
   getTypeAliasInstantiationKey,
   getStringLiteralValue,
   everyType,
@@ -137,7 +143,7 @@ import { Checker_instantiateType, Checker_getTypeFromTypeNode, Checker_mapType, 
 import { Checker_getTypeOfSymbol, Checker_getWriteTypeOfSymbol, Checker_instantiateSymbol, Checker_instantiateTypeWithAlias, Checker_instantiateTypeAlias, Checker_getDeclaredTypeOfSymbol, Checker_getNameTypeFromMappedType, Checker_isMappedTypeGenericIndexedAccess, Checker_getIndexedAccessTypeOrUndefined, Checker_substituteIndexedMappedType, Checker_isGenericIndexType, Checker_getIndexTypeForMappedType, Checker_mapTypeWithAlias, Checker_getSymbolOfDeclaration, Checker_registerForUnusedIdentifiersCheck, Checker_getIndexInfosOfType, Checker_getLiteralTypeFromProperty, Checker_getNonMissingTypeOfSymbol, Checker_hasBindableName, Checker_getParentOfSymbol, Checker_getPropertyOfObjectType, Checker_getIndexTypeOfType, Checker_resolveStructuredTypeMembers, Checker_setStructuredTypeMembers, Checker_newSymbol } from "./symbols.js";
 import { Checker_areTypeParametersIdentical, Checker_getConstraintOfTypeParameter, Checker_getConstraintFromTypeParameter, Checker_fillMissingTypeArguments, Checker_getMinTypeArgumentCount, Checker_isTypeParameterPossiblyReferenced, Checker_getTypeParameterFromMappedType, Checker_getOuterTypeParameters, Checker_getDeclaredTypeOfTypeParameter, Checker_getRestrictiveTypeParameter, Checker_getContextualTypeForArgument, Checker_getApplicableIndexInfos, Checker_checkIndexConstraintForIndexSignature, Checker_hasCorrectTypeArgumentArity, Checker_checkTypeArguments, Checker_getSignatureInstantiation } from "./signatures.js";
 import { Checker_checkSourceElement, Checker_error } from "./support.js";
-import { Checker_grammarErrorOnNode } from "../grammarchecks.js";
+import { Checker_grammarErrorForTypeNode } from "../grammarchecks.js";
 import { Checker_isTypeAssignableTo } from "../relater.js";
 import { NewTextRange } from "../../core/text.js";
 import { SkipTrivia } from "../../scanner/scanner.js";
@@ -178,7 +184,7 @@ import { Checker_addDiagnostic } from "../checker.js";
 export function Checker_checkInferType(receiver: GoPtr<Checker>, node: GoPtr<Node>): void {
   if (FindAncestor(node, (n: GoPtr<Node>): bool =>
     (n!.Parent !== undefined && n!.Parent!.Kind === KindConditionalType && AsConditionalTypeNode(n!.Parent)!.ExtendsType === n) as bool) === undefined) {
-    Checker_grammarErrorOnNode(receiver, node, X_infer_declarations_are_only_permitted_in_the_extends_clause_of_a_conditional_type);
+    Checker_grammarErrorForTypeNode(receiver, node, node, false, X_infer_declarations_are_only_permitted_in_the_extends_clause_of_a_conditional_type);
   }
   const typeParameterDeclarationNode = AsInferTypeNode(node)!.TypeParameter;
   Checker_checkSourceElement(receiver, typeParameterDeclarationNode);
@@ -468,7 +474,7 @@ export function Checker_getInstantiationExpressionType(receiver: GoPtr<Checker>,
     return SameMap(applicableSignatures, (sig): GoPtr<Signature> => {
       const typeArgumentTypes = Checker_checkTypeArguments(receiver, sig, typeArgumentNodes, true, undefined);
       if (typeArgumentTypes !== undefined) {
-        return Checker_getSignatureInstantiation(receiver, sig, typeArgumentTypes, IsInJSFile(sig!.declaration), undefined);
+        return Checker_getSignatureInstantiation(receiver, sig, typeArgumentTypes, IsInJSFile(sig!.declaration), undefined, undefined);
       }
       return sig;
     });
@@ -1134,6 +1140,7 @@ export function Checker_getObjectTypeInstantiation(receiver: GoPtr<Checker>, t: 
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.getConditionalTypeInstantiation","kind":"method","status":"implemented","sigHash":"6b968bc364931de58a7e1860c88141bf9e4d160ea626bb1f4d4301dd21243de4","bodyHash":"90ad230272a3961872dd5ed1c18b8cd8769135b6e6ca4e6a717732c2a3650471"}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"The normal entry retains the native instantiation cache and absent capture. Explicit alias queries recompute through that same distribution worker to retain bounded conditional decisions and independently validate the cached result."}
  *
  * Go source:
  * func (c *Checker) getConditionalTypeInstantiation(t *Type, mapper *TypeMapper, forConstraint bool, alias *TypeAlias) *Type {
@@ -1170,13 +1177,23 @@ export function Checker_getObjectTypeInstantiation(receiver: GoPtr<Checker>, t: 
  * }
  */
 export function Checker_getConditionalTypeInstantiation(receiver: GoPtr<Checker>, t: GoPtr<Type>, mapper: GoPtr<TypeMapper>, forConstraint: bool, alias: GoPtr<TypeAlias>): GoPtr<Type> {
+  return Checker_getConditionalTypeInstantiationWithCapture(receiver, t, mapper, forConstraint, alias, undefined);
+}
+
+export function Checker_getConditionalTypeInstantiationWithCapture(receiver: GoPtr<Checker>, t: GoPtr<Type>, mapper: GoPtr<TypeMapper>, forConstraint: bool, alias: GoPtr<TypeAlias>, capture: ExtensionConditionalCapture | undefined): GoPtr<Type> {
+  admitNativeChecker(receiver, "work");
   const root = Type_AsConditionalType(t)!.root;
-  if (root!.outerTypeParameters.length !== 0) {
-    const typeArguments = Map(root!.outerTypeParameters, (tp: GoPtr<Type>): GoPtr<Type> => TypeMapper_Map(mapper, tp));
-    const key = getConditionalTypeKey(typeArguments, alias, forConstraint);
-    let result = root!.instantiations.get(key);
-    if (result === undefined) {
-      const newMapper = newTypeMapper(root!.outerTypeParameters, typeArguments);
+  const parameters = root!.outerTypeParameters;
+  if (parameters.length !== 0) {
+    const typeArguments = instantiateConditionalArguments(receiver, parameters, mapper);
+    const key = getConditionalTypeKey(receiver, typeArguments, alias, forConstraint);
+    admitNativeChecker(receiver, "work");
+    const instantiations = root!.instantiations;
+    const cached = instantiations.get(key);
+    let result = cached;
+    if (result === undefined || capture !== undefined) {
+      const newMapper = createConditionalMapper(receiver, parameters, typeArguments);
+      admitNativeChecker(receiver, "work", 2);
       const checkType = root!.checkType;
       let distributionType: GoPtr<Type> = undefined;
       if (root!.isDistributive) {
@@ -1184,12 +1201,22 @@ export function Checker_getConditionalTypeInstantiation(receiver: GoPtr<Checker>
       }
       if (distributionType !== undefined && checkType !== distributionType && (distributionType!.flags & (TypeFlagsUnion | TypeFlagsNever)) !== 0) {
         result = Checker_mapTypeWithAlias(receiver, distributionType, (innerT: GoPtr<Type>): GoPtr<Type> => {
-          return Checker_getConditionalType(receiver, root, prependTypeMapping(checkType, innerT, newMapper), forConstraint, undefined);
+          return capture === undefined
+            ? Checker_getConditionalType(receiver, root, prependTypeMapping(checkType, innerT, newMapper), forConstraint, undefined)
+            : Checker_getConditionalTypeWithCapture(receiver, root, prependTypeMapping(checkType, innerT, newMapper), forConstraint, undefined, capture);
         }, alias);
       } else {
-        result = Checker_getConditionalType(receiver, root, newMapper, forConstraint, alias);
+        result = capture === undefined
+          ? Checker_getConditionalType(receiver, root, newMapper, forConstraint, alias)
+          : Checker_getConditionalTypeWithCapture(receiver, root, newMapper, forConstraint, alias, capture);
       }
-      root!.instantiations.set(key, result);
+      if (capture === undefined) {
+        admitNativeChecker(receiver, "retained");
+        instantiations.set(key, result);
+      }
+    }
+    if (capture !== undefined && cached !== undefined) {
+      return result !== undefined && Checker_isTypeIdenticalTo(receiver, result, cached) ? cached : undefined;
     }
     return result;
   }
@@ -1258,6 +1285,7 @@ export function Checker_getConstraintDeclarationForMappedType(receiver: GoPtr<Ch
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.getTypeAliasInstantiation","kind":"method","status":"implemented","sigHash":"f6bed79b5fe6c3b11a594664f7e6283bbce7162f58985fb7a9856433761a34d8","bodyHash":"29d45b8fb5ebd9d1a56aa7137cb0fa907b55b3599d7035eceee083124e579c9e"}
+ * @tsgo-override {"category":"extension-host","allow":["body"],"reason":"Retain only the already selected suffix on the actual alias descriptor; preserve the native written argument vector, cache key and one default evaluation."}
  *
  * Go source:
  * func (c *Checker) getTypeAliasInstantiation(symbol *ast.Symbol, typeArguments []*Type, alias *TypeAlias) *Type {
@@ -1300,8 +1328,13 @@ export function Checker_getTypeAliasInstantiation(receiver: GoPtr<Checker>, symb
   const key = getTypeAliasInstantiationKey(typeArguments, alias);
   let instantiation = links!.instantiations.get(key);
   if (instantiation === undefined) {
-    const mapper = newTypeMapper(typeParameters, Checker_fillMissingTypeArguments(receiver, typeArguments, typeParameters, Checker_getMinTypeArgumentCount(receiver, typeParameters), IsInJSFile(symbol_!.ValueDeclaration)));
-    instantiation = Checker_instantiateTypeWithAlias(receiver, t, mapper, alias);
+    const effectiveArguments = Checker_fillMissingTypeArguments(receiver, typeArguments, typeParameters,
+      Checker_getMinTypeArgumentCount(receiver, typeParameters), IsInJSFile(symbol_!.ValueDeclaration));
+    const selectedAlias = alias !== undefined && alias.symbol === symbol_ && typeArguments.length < effectiveArguments.length
+      && alias.typeArguments.length === typeArguments.length && alias.typeArguments.every((argument, index) => argument === typeArguments[index])
+      ? { ...alias, defaultTypeArguments: effectiveArguments.slice(typeArguments.length) } : alias;
+    const mapper = newTypeMapper(typeParameters, effectiveArguments);
+    instantiation = Checker_instantiateTypeWithAlias(receiver, t, mapper, selectedAlias);
     links!.instantiations.set(key, instantiation);
   }
   return instantiation;

@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import type { ResolvedSourceCallInfo, ResolvedSourceElementAccessInfo, ResolvedSourceObjectLiteralElementInfo, ResolvedSourcePropertyAccessInfo, TypeCheckerQueries } from "./type-checker.js";
+import type { TypePropertyInfo, TypeShapeQueries } from "./type-shape.js";
+import type { RetainedTypeAliasApplication } from "./type-applications.js";
+import type { Type } from "../internal/checker/types.js";
 import type { bool } from "../go/scalars.js";
 import type { GoPtr } from "../go/compat.js";
 import { Background } from "../go/context.js";
@@ -16,9 +20,53 @@ import type { ParseConfigHost } from "../internal/tsoptions/tsconfigparsing.js";
 import { GetParsedCommandLineOfConfigFile } from "../internal/tsoptions/tsconfigparsing.js";
 import { FromMap } from "../internal/vfs/vfstest/vfstest.js";
 
+export function requireApplicableCallInfo(
+  evidence: ResolvedSourceCallInfo | undefined,
+): Extract<ResolvedSourceCallInfo, { readonly kind: "applicable" }> {
+  assert.ok(evidence?.kind === "applicable", "The original valid call requires an actual applicable checker candidate.");
+  return evidence;
+}
+
+export function propertyRows(shape: TypeShapeQueries, type: GoPtr<Type>): readonly TypePropertyInfo[] {
+  const selected = shape.getStructuredInventory(type, () => null);
+  assert.equal(selected.kind, "complete", "An actual property query has its owning checker.");
+  const inventory = selected.value.properties;
+  const rows: TypePropertyInfo[] = [];
+  while (true) {
+    const row = inventory.next();
+    assert.equal(row.kind, "complete");
+    if (row.value === null) return rows;
+    rows.push(row.value);
+  }
+}
+
+export function aliasApplication(shape: TypeShapeQueries, type: GoPtr<Type>): RetainedTypeAliasApplication | undefined {
+  const result = shape.acquireTypeAliasApplication(type, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
+}
+
+export function propertyAccess(checker: TypeCheckerQueries, node: GoPtr<Node>): GoPtr<ResolvedSourcePropertyAccessInfo> {
+  const result = checker.acquireResolvedPropertyAccess(node, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
+}
+
+export function objectElement(checker: TypeCheckerQueries, node: GoPtr<Node>): GoPtr<ResolvedSourceObjectLiteralElementInfo> {
+  const result = checker.acquireResolvedObjectLiteralElement(node, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
+}
+
+export function elementAccess(checker: TypeCheckerQueries, node: GoPtr<Node>): GoPtr<ResolvedSourceElementAccessInfo> {
+  const result = checker.acquireResolvedElementAccess(node, () => null);
+  assert.notEqual(result.kind, "refused");
+  return result.kind === "complete" ? result.value : undefined;
+}
+
 export function createProgram(
   sourceText: string,
-  settings: { readonly noLib?: boolean; readonly fileName?: "index.ts" | "index.js"; readonly checkJs?: boolean } = {},
+  settings: { readonly noLib?: boolean; readonly fileName?: "index.ts" | "index.js"; readonly checkJs?: boolean; readonly target?: "esnext" } = {},
 ): { readonly program: GoPtr<Program>; readonly index: GoPtr<SourceFile> } {
   const fileName = settings.fileName ?? "index.ts";
   const sourcePath = `/src/${fileName}`;
@@ -30,6 +78,7 @@ export function createProgram(
         module: "esnext",
         moduleResolution: "bundler",
         strict: true,
+        ...(settings.target === undefined ? {} : { target: settings.target }),
         ...(settings.checkJs === true ? { allowJs: true, checkJs: true, noEmit: true } : {}),
       },
       files: [fileName],

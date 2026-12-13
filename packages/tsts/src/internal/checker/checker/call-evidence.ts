@@ -9,10 +9,12 @@ import { LinkStore_Get } from "../../core/linkstore.js";
 import type {
   CheckedCallSelectionSeed,
   CheckedCallSourceSelectionProvenance,
+  EffectiveCallArgumentOrigin,
   SignatureLinks,
   Type,
 } from "../types.js";
 import type { Checker } from "./state.js";
+import type { InterfaceCallApplication } from "./interface-call-application.js";
 import { journalSelectedCallEvidence } from "./selected-call-evidence-transaction.js";
 
 export interface PropertyCallCalleeEvidence {
@@ -24,6 +26,7 @@ export interface PropertyCallCalleeEvidence {
   readonly receiverType: GoPtr<Type>;
   readonly receiverSymbol?: GoPtr<Symbol>;
   readonly receiverDeclaration?: GoPtr<Node>;
+  readonly namedMethodApplication?: InterfaceCallApplication;
 }
 
 export interface ElementCallCalleeEvidence {
@@ -35,6 +38,7 @@ export interface ElementCallCalleeEvidence {
   readonly selectedElementIndex?: number;
   readonly receiverType: GoPtr<Type>;
   readonly argumentType: GoPtr<Type>;
+  readonly namedMethodApplication?: InterfaceCallApplication;
 }
 
 export function callEvidenceWantedForCallee(callee: GoPtr<Node>): boolean {
@@ -108,6 +112,7 @@ export function retainPropertyCallCalleeEvidence(
       selectedDeclaration,
     ),
     receiver: receiverEvidence,
+    ...(evidence.namedMethodApplication === undefined ? {} : { namedMethodApplication: evidence.namedMethodApplication }),
     calleeAccess: Object.freeze({
       kind: "property",
       expression: propertyAccessExpression,
@@ -156,6 +161,7 @@ export function retainElementCallCalleeEvidence(
       selectedDeclaration,
     ),
     receiver: receiverEvidence,
+    ...(evidence.namedMethodApplication === undefined ? {} : { namedMethodApplication: evidence.namedMethodApplication }),
     calleeAccess: Object.freeze({
       kind: "element",
       expression: elementAccessExpression,
@@ -176,6 +182,18 @@ export function retainElementCallCalleeEvidence(
   });
 }
 
+export function retainCallArgumentOrigins(
+  checker: Checker,
+  callExpression: Node,
+  origins: readonly EffectiveCallArgumentOrigin[],
+): void {
+  const links = LinkStore_Get(checker.signatureLinks, callExpression) as SignatureLinks;
+  retainCallSelectionSeed(checker, callExpression, {
+    ...links.checkedCallSelectionSeed,
+    argumentOrigins: origins,
+  });
+}
+
 function retainCallSelectionSeed(
   checker: Checker,
   callExpression: Node,
@@ -183,7 +201,8 @@ function retainCallSelectionSeed(
 ): CheckedCallSelectionSeed {
   const links = LinkStore_Get(checker.signatureLinks, callExpression) as SignatureLinks;
   journalSelectedCallEvidence(checker, links);
-  const seed = Object.freeze({ ...incoming });
+  const origins = incoming.argumentOrigins ?? links.checkedCallSelectionSeed?.argumentOrigins;
+  const seed = Object.freeze({ ...incoming, ...(origins === undefined ? {} : { argumentOrigins: origins }) });
   links.checkedCallSelectionSeed = seed;
   return seed;
 }

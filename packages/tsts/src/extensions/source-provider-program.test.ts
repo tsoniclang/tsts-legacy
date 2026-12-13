@@ -1,3 +1,5 @@
+import { elementAccess, propertyAccess } from "../services/type-checker-test-support.js";
+import { requireApplicableCallInfo } from "../services/type-checker-test-support.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Diagnostic_Code, Diagnostic_String } from "../internal/ast/diagnostic.js";
@@ -15,6 +17,13 @@ import {
   testCoreDeclarations,
   testNoLibCompilerOptions,
 } from "./source-provider-test-support.js";
+import type { ResolvedSourcePropertyAccessInfo } from "../services/type-checker.js";
+
+// The member arm of a property access's result. Nothing stays nothing; the other arm is not expected in this file.
+function memberAccess(info: ResolvedSourcePropertyAccessInfo | undefined): Extract<ResolvedSourcePropertyAccessInfo, { readonly kind: "member" }> | undefined {
+  if (info === undefined || info.kind === "member") return info;
+  throw new Error("A member access was expected.");
+}
 
 test("source provider declarations bind through normal checking and retain exact provider identities", () => {
   const moduleSpecifier = "@test/native/counter.js";
@@ -67,23 +76,23 @@ test("source provider declarations bind through normal checking and retain exact
   assert.equal(calls.length, 1);
   assert.equal(properties.length, 2);
 
-  const call = source.checker.getResolvedCallInfo(calls[0]);
-  assert.equal(call?.outcome, "applicable");
-  assert.equal(call?.sourceCalleeAccess?.kind, "property");
+  const call = requireApplicableCallInfo(source.checker.getResolvedCallInfo(calls[0]));
+  assert.equal(call?.kind, "applicable");
+  assert.equal(call?.selection.calleeAccess?.kind, "property");
   assert.equal(
-    checked.sourceFacts?.getFact(call?.sourceCalleeAccess?.selectedDeclaration, providerVirtualDeclarationFactKey)?.memberId,
+    checked.sourceFacts?.getFact(call?.selection.calleeAccess?.selectedDeclaration, providerVirtualDeclarationFactKey)?.memberId,
     "Counter::increment",
   );
   assert.equal(
     checked.sourceFacts?.getFact(
-      source.checker.getSignatureDeclaration(call?.selectedSignature),
+      source.checker.getSignatureDeclaration(call?.selection.application.instantiatedSignature),
       providerVirtualDeclarationFactKey,
     )?.signatureId,
     "Counter::increment()",
   );
 
   const valueProperty = properties
-    .map((property) => source.checker.getResolvedPropertyAccessInfo(property))
+    .map((property) => memberAccess(propertyAccess(source.checker, property)))
     .find((info) =>
       checked.sourceFacts?.getFact(info?.selectedDeclaration, providerVirtualDeclarationFactKey)?.memberId
       === "Counter::value");
@@ -163,10 +172,10 @@ test("source provider facts distinguish same-spelling static and instance member
     sourceFile,
     checked.ast.children,
     checked.ast.is.IsCallExpression,
-  ).map((node) => source.checker.getResolvedCallInfo(node));
+  ).map((node) => requireApplicableCallInfo(source.checker.getResolvedCallInfo(node)));
   assert.equal(calls.length, 2);
   const facts = calls.map((call) =>
-    checked.sourceFacts?.getFact(call?.sourceCalleeAccess?.selectedDeclaration, providerVirtualDeclarationFactKey));
+    checked.sourceFacts?.getFact(call?.selection.calleeAccess?.selectedDeclaration, providerVirtualDeclarationFactKey));
   assert.deepEqual(
     facts.map((fact) => [fact?.memberId, fact?.memberStatic]),
     [
@@ -303,10 +312,10 @@ test("source type family arities remain nominally distinct during overload selec
   );
   assert.deepEqual(
     calls.map((call) => {
-      const callInfo = source.checker.getResolvedCallInfo(call);
-      assert.equal(callInfo?.outcome, "applicable");
+      const callInfo = requireApplicableCallInfo(source.checker.getResolvedCallInfo(call));
+      assert.equal(callInfo?.kind, "applicable");
       return checked.sourceFacts?.getFact(
-        source.checker.getSignatureDeclaration(callInfo.selectedSignature),
+        source.checker.getSignatureDeclaration(callInfo.selection.application.instantiatedSignature),
         providerVirtualDeclarationFactKey,
       )?.signatureId;
     }),
@@ -364,7 +373,7 @@ test("provider index signatures expose exact declaration evidence without fabric
     checked.ast.children,
     checked.ast.is.IsElementAccessExpression,
   )[0];
-  const info = source.checker.getResolvedElementAccessInfo(element);
+  const info = elementAccess(source.checker, element);
   assert.equal(info?.selectedSymbol === undefined, true);
   assert.ok(info?.selectedDeclaration !== undefined);
   assert.equal(
@@ -463,7 +472,7 @@ test("provider import slices compose one public export identity independent of d
   assert.deepEqual(providerIdentities, ["Consumer", "Reader", "Writer"]);
 });
 
-test("provider parameter modes remain declaration facts keyed by exact signature parameter", () => {
+test("provider parameter modes include the by-value default on the exact signature parameter", () => {
   const moduleSpecifier = "@test/native/ref.js";
   const model: ProviderDeclarationModel = {
     moduleSpecifier,
@@ -474,7 +483,11 @@ test("provider parameter modes remain declaration facts keyed by exact signature
       kind: "function",
       signatures: [{
         id: "update(ref number)",
-        parameters: [{ name: "value", type: { kind: "number" }, passingMode: "byref-readwrite" }],
+        parameters: [
+          { name: "value", type: { kind: "number" }, passingMode: "byref-readwrite" },
+          { name: "input", type: { kind: "number" } },
+          { name: "explicit", type: { kind: "number" }, passingMode: "by-value" },
+        ],
         returnType: { kind: "void" },
       }],
     }],
@@ -482,7 +495,8 @@ test("provider parameter modes remain declaration facts keyed by exact signature
   const checked = providerSession(model, [
     `import { update } from "${moduleSpecifier}";`,
     "let value = 1;",
-    "update(value);",
+    "function unrelated(input: number): number { return input; }",
+    "update(value, 2, 3);",
   ].join("\n")).checkSource();
 
   assertNoDiagnostics(checked);
@@ -493,13 +507,17 @@ test("provider parameter modes remain declaration facts keyed by exact signature
     checked.ast.children,
     checked.ast.is.IsCallExpression,
   )[0];
-  const call = source.checker.getResolvedCallInfo(callNode);
-  const parameter = call?.sourceSelectedSignatureParameters[0];
-  assert.equal(parameter?.parameterName, "value");
-  assert.equal(
-    checked.sourceFacts?.getFact(parameter?.parameterDeclaration, argumentPassingFactKey)?.mode,
-    "byref-readwrite",
-  );
+  const call = requireApplicableCallInfo(source.checker.getResolvedCallInfo(callNode));
+  assert.deepEqual(call?.selection.parameters.map(parameter => [
+    parameter.parameterName, checked.sourceFacts?.getFact(parameter.parameterDeclaration, argumentPassingFactKey),
+  ]), [
+    ["value", { role: "declaration", mode: "byref-readwrite" }],
+    ["input", { role: "declaration", mode: "by-value" }],
+    ["explicit", { role: "declaration", mode: "by-value" }],
+  ]);
+  const [unrelated] = findNodes(sourceFile, checked.ast.children, checked.ast.is.IsParameterDeclaration);
+  assert.equal(unrelated !== undefined, true);
+  assert.equal(checked.sourceFacts?.getFact(unrelated, argumentPassingFactKey), undefined);
 });
 
 test("source-file queries retain checker ownership for instantiated provider signature parameters", () => {
@@ -545,12 +563,12 @@ test("source-file queries retain checker ownership for instantiated provider sig
     checked.ast.children,
     checked.ast.is.IsCallExpression,
   )[0];
-  const calleeType = source.checker.getResolvedCallInfo(call)?.sourceCallee.type;
+  const calleeType = requireApplicableCallInfo(source.checker.getResolvedCallInfo(call))?.selection.callee.type;
   const signature = source.checker.getCallSignaturesOfType(calleeType)[0];
   const parameter = source.checker.getSignatureParameters(signature)[0];
 
   assert.equal(source.checker.typeToString(source.checker.getTypeOfSymbol(parameter)), "number[]");
-  assert.equal(source.checker.typeToString(source.checker.getReturnTypeOfSignature(signature)), "number");
+  assert.equal(source.checker.typeToString(source.checker.getReturnTypeOfSignature(signature)?.type), "number");
 });
 
 function providerSession(model: ProviderDeclarationModel, source: string) {

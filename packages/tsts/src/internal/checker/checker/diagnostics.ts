@@ -1,4 +1,7 @@
+import type { LiteralConstructionOwner } from "./literal-creation.js";
 import type { bool, int } from "../../../go/scalars.js";
+import type { ResolvedCallApplicationEvidence } from "../types.js";
+import { retainBackingDiagnosticEnvelope, retainBackingDiagnosticNotes, retainCallApplicabilityDiagnostics, withBackingCandidate } from "./backing-constraint-evidence.js";
 import type { GoPtr, GoSlice } from "../../../go/compat.js";
 import type { Context } from "../../../go/context.js";
 import { Node_Text, Node_Members, Node_Statements, Node_CanHaveStatements, Node_Expression, Node_Arguments, Node_TypeArgumentList, Node_TypeArguments, Node_Parameters, Node_TagName, Node_Symbol, Node_Type, Node_Initializer, SourceFile_Diagnostics, SourceFile_Text } from "../../ast/ast.js";
@@ -46,7 +49,7 @@ import { IsInTypeQuery } from "../utilities.js";
 import { Checker_checkNotCanceled } from "../utilities.js";
 import type { CallState, Checker, IterationUse, TypeFacts, UnusedKind, WideningKind } from "./state.js";
 import { CheckModeNormal, createDiagnosticForNode, getAdjustedNodeForError, getErrorNodeForCallNode, getFirstDeclaration, isES2015OrLaterConstructorName, isES2015OrLaterIterable, isPrimitiveTypeName, isRestParameter, TypeFactsIsNull, TypeFactsIsUndefined, TypeFactsIsUndefinedOrNull, UnusedKindLocal, UnusedKindParameter, WideningKindNormal, WideningKindFunctionReturn, WideningKindGeneratorNext, WideningKindGeneratorYield, IterationTypeKindReturn, IterationTypeKindYield, IterationTypeKindNext } from "./state.js";
-import { Checker_error } from "./support.js";
+import { Checker_error, retainOccurrenceFailure } from "./support.js";
 import { Checker_getThisContainer, Checker_addImplementationSuccessElaboration } from "./support-queries.js";
 import { Checker_getCombinedNodeFlagsCached, Checker_errorAndMaybeSuggestAwait, Checker_checkSourceFile } from "./syntax-checking.js";
 import { Checker_getContextualSignatureForFunctionLikeDeclaration, Checker_getIterationTypeOfGeneratorFunctionReturnType, Checker_getMinTypeArgumentCount, Checker_getReturnTypeOfSignature, Checker_getSignaturesOfType, Checker_getSpreadArgumentIndex, Checker_getTypeArguments, Checker_hasCorrectTypeArgumentArity, Checker_isSignatureApplicable, Checker_checkTypeArguments, Checker_resolveUntypedCall } from "./signatures.js";
@@ -365,13 +368,12 @@ export function Checker_checkAndReportErrorForUsingTypeAsValue(receiver: GoPtr<C
     if (symbol !== undefined) {
       const allFlags = Checker_getSymbolFlags(receiver, symbol);
       if ((allFlags & SymbolFlagsValue) === 0) {
-        if (isES2015OrLaterConstructorName(name)) {
-          Checker_error(receiver, errorLocation, X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_es2015_or_later, name);
-        } else if (Checker_maybeMappedType(receiver, errorLocation, symbol)) {
-          Checker_error(receiver, errorLocation, X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here_Did_you_mean_to_use_1_in_0, name, IfElse(name === "K", "P", "K"));
-        } else {
-          Checker_error(receiver, errorLocation, X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here, name);
-        }
+        const diagnostic = isES2015OrLaterConstructorName(name)
+          ? NewDiagnosticForNode(errorLocation, X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_es2015_or_later, name)
+          : Checker_maybeMappedType(receiver, errorLocation, symbol)
+            ? NewDiagnosticForNode(errorLocation, X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here_Did_you_mean_to_use_1_in_0, name, IfElse(name === "K", "P", "K"))
+            : NewDiagnosticForNode(errorLocation, X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here, name);
+        retainOccurrenceFailure(c, errorLocation, Checker_addDiagnostic(receiver, diagnostic));
         return true;
       }
     }
@@ -847,25 +849,39 @@ export function Checker_unusedIsError(receiver: GoPtr<Checker>, kind: UnusedKind
  * }
  */
 export function Checker_checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t: GoPtr<Type>, node: GoPtr<Node>, reportError: (c: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts) => void): GoPtr<Type> {
+  const checked = checkNonNullTypeWithReporter(receiver, t, node, reportError);
+  return checked !== undefined && "code" in checked ? receiver!.errorType : checked;
+}
+
+export function checkInvocationCallee(receiver: GoPtr<Checker>, t: GoPtr<Type>, call: Node): GoPtr<Type> | Diagnostic {
+  return checkNonNullTypeWithReporter(receiver, t, Node_Expression(call), Checker_reportCannotInvokePossiblyNullOrUndefinedError, call);
+}
+
+export function checkMemberReceiver(receiver: GoPtr<Checker>, t: GoPtr<Type>, access: Node): GoPtr<Type> {
+  const checked = checkNonNullTypeWithReporter(receiver, t, Node_Expression(access), reportNullableObjectDiagnostic, access);
+  return checked !== undefined && "code" in checked ? receiver!.errorType : checked;
+}
+
+function checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t: GoPtr<Type>, node: GoPtr<Node>,
+  reportError: (checker: GoPtr<Checker>, operand: GoPtr<Node>, facts: TypeFacts) => GoPtr<Diagnostic> | void, operation?: Node): GoPtr<Type> | Diagnostic {
   const c = receiver!;
   if (c.strictNullChecks && (t!.flags & TypeFlagsUnknown) !== 0) {
     if (IsEntityNameExpression(node)) {
       const nodeText = entityNameToString(node);
       if (nodeText.length < 100) {
-        Checker_error(receiver, node, X_0_is_of_type_unknown, nodeText);
-        return c.errorType;
+        return Checker_error(receiver, node, X_0_is_of_type_unknown, nodeText) ?? c.errorType;
       }
     }
-    Checker_error(receiver, node, Object_is_of_type_unknown);
-    return c.errorType;
+    return Checker_error(receiver, node, Object_is_of_type_unknown) ?? c.errorType;
   }
   const facts = Checker_getTypeFacts(receiver, t, TypeFactsIsUndefinedOrNull);
   if ((facts & TypeFactsIsUndefinedOrNull) !== 0) {
-    reportError(receiver, node, facts);
+    const cause = reportError(receiver, node, facts);
     const nonNullable = Checker_GetNonNullableType(receiver, t);
     if ((nonNullable!.flags & (TypeFlagsNullable | TypeFlagsNever)) !== 0) {
-      return c.errorType;
+      return cause ?? c.errorType;
     }
+    if (cause !== undefined) retainOccurrenceFailure(c, operation, cause);
     return nonNullable;
   }
   return t;
@@ -904,30 +920,32 @@ export function Checker_checkNonNullTypeWithReporter(receiver: GoPtr<Checker>, t
  * }
  */
 export function Checker_reportObjectPossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): void {
+  reportNullableObjectDiagnostic(receiver, node, facts);
+}
+
+function reportNullableObjectDiagnostic(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): GoPtr<Diagnostic> {
   let nodeText = "";
   if (IsEntityNameExpression(node)) {
     nodeText = entityNameToString(node);
   }
   if (node!.Kind === KindNullKeyword) {
-    Checker_error(receiver, node, The_value_0_cannot_be_used_here, "null");
-    return;
+    return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, The_value_0_cannot_be_used_here, "null"));
   }
   if (nodeText !== "" && nodeText.length < 100) {
     if (IsIdentifier(node) && nodeText === "undefined") {
-      Checker_error(receiver, node, The_value_0_cannot_be_used_here, "undefined");
-      return;
+      return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, The_value_0_cannot_be_used_here, "undefined"));
     }
-    Checker_error(receiver, node, IfElse((facts & TypeFactsIsUndefined) !== 0,
+    return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, IfElse((facts & TypeFactsIsUndefined) !== 0,
       IfElse((facts & TypeFactsIsNull) !== 0,
         X_0_is_possibly_null_or_undefined,
         X_0_is_possibly_undefined),
-      X_0_is_possibly_null), nodeText);
+      X_0_is_possibly_null), nodeText));
   } else {
-    Checker_error(receiver, node, IfElse((facts & TypeFactsIsUndefined) !== 0,
+    return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, IfElse((facts & TypeFactsIsUndefined) !== 0,
       IfElse((facts & TypeFactsIsNull) !== 0,
         Object_is_possibly_null_or_undefined,
         Object_is_possibly_undefined),
-      Object_is_possibly_null));
+      Object_is_possibly_null)));
   }
 }
 
@@ -1010,6 +1028,7 @@ export function Checker_getDiagnosticHeadMessageForDecoratorResolution(receiver:
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.reportCallResolutionErrors","kind":"method","status":"implemented","sigHash":"b53e1df31b2b460a4600844bf3e882cae56f028872e89dd7ef8a480d9ee5748a","bodyHash":"437b02d32034811e1876ce1d3b383c0ea77ceaac1f48bc703e360a90ff002840"}
+ * @tsgo-override {"category":"extension-host","allow":["body","signature"],"reason":"Takes the original application evidence of the candidates as a sixth, optional parameter. When the candidate being reported has such evidence, its applicability check or type-argument check runs with that candidate pushed as the backing-constraint candidate, and the diagnostic chains and notes built for the last overload, and the diagnostic for the call node, are recorded in the checker's backing-constraint evidence state. The calls that build, chain, annotate and add each diagnostic are those of the TS-Go body, in the same order. R5-23 retains the explicit native result-construction publication owner without changing native checking or caching decisions.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::CallState>,packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Signature>>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/diagnostics/diagnostics.ts::Message>)=>void","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::CallState>,packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Signature>>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/diagnostics/diagnostics.ts::Message>,?raw(readonly ResolvedCallApplicationEvidence[]),?packages/tsts/src/internal/checker/checker/literal-creation.ts::LiteralConstructionOwner)=>void"}
  *
  * Go source:
  * func (c *Checker) reportCallResolutionErrors(node *ast.Node, s *CallState, signatures []*Signature, headMessage *diagnostics.Message) {
@@ -1048,30 +1067,46 @@ export function Checker_getDiagnosticHeadMessageForDecoratorResolution(receiver:
  * 	}
  * }
  */
-export function Checker_reportCallResolutionErrors(receiver: GoPtr<Checker>, node: GoPtr<Node>, s: GoPtr<CallState>, signatures: GoSlice<GoPtr<Signature>>, headMessage: GoPtr<Message>): void {
+export function Checker_reportCallResolutionErrors(receiver: GoPtr<Checker>, node: GoPtr<Node>, s: GoPtr<CallState>, signatures: GoSlice<GoPtr<Signature>>, headMessage: GoPtr<Message>, applications?: readonly ResolvedCallApplicationEvidence[], constructionOwner?: LiteralConstructionOwner): void {
   const c = receiver!;
   if (s!.candidatesForArgumentError.length !== 0) {
     const last = s!.candidatesForArgumentError[s!.candidatesForArgumentError.length - 1];
     const diags: Array<GoPtr<Diagnostic>> = [];
-    Checker_isSignatureApplicable(receiver, s!.node, s!.args, last, c.assignableRelation, CheckModeNormal, true as bool, diags);
+    const application = applications?.findLast(candidate => candidate.instantiatedSignature === last);
+    const operation = () => Checker_isSignatureApplicable(receiver, s!.node, s!.args, last,
+      c.assignableRelation, CheckModeNormal, true as bool, diags, constructionOwner);
+    if (application === undefined) operation();
+    else withBackingCandidate(c, application, operation);
     for (let diagnostic of diags) {
       if (s!.candidatesForArgumentError.length > 1) {
         diagnostic = NewDiagnosticChain(diagnostic, The_last_overload_gave_the_following_error);
+        retainBackingDiagnosticEnvelope(c, diagnostic!);
         diagnostic = NewDiagnosticChain(diagnostic, No_overload_matches_this_call);
+        retainBackingDiagnosticEnvelope(c, diagnostic!);
       }
       if (headMessage !== undefined) {
         diagnostic = NewDiagnosticChain(diagnostic, headMessage);
+        retainBackingDiagnosticEnvelope(c, diagnostic!);
       }
       if (last!.declaration !== undefined && s!.candidatesForArgumentError.length > 1) {
-        Diagnostic_AddRelatedInfo(diagnostic, NewDiagnosticForNode(last!.declaration, The_last_overload_is_declared_here));
+        const note = NewDiagnosticForNode(last!.declaration, The_last_overload_is_declared_here);
+        Diagnostic_AddRelatedInfo(diagnostic, note);
+        retainBackingDiagnosticNotes(c, diagnostic!, [note]);
       }
+      const previousNotes = diagnostic!.relatedInformation.length;
       Checker_addImplementationSuccessElaboration(receiver, s, last, diagnostic);
+      retainBackingDiagnosticNotes(c, diagnostic!, diagnostic!.relatedInformation.slice(previousNotes));
+      if (node !== undefined && diagnostic !== undefined) retainCallApplicabilityDiagnostics(c, node, [diagnostic]);
       Checker_addDiagnostic(receiver, diagnostic);
     }
   } else if (s!.candidateForArgumentArityError !== undefined) {
     Checker_addDiagnostic(receiver, Checker_getArgumentArityError(receiver, s!.node, [s!.candidateForArgumentArityError], s!.args, headMessage));
   } else if (s!.candidateForTypeArgumentError !== undefined) {
-    Checker_checkTypeArguments(receiver, s!.candidateForTypeArgumentError, Node_TypeArguments(s!.node) ?? [], true as bool, headMessage);
+    const application = applications?.findLast(candidate => candidate.signature === s!.candidateForTypeArgumentError);
+    const operation = () => Checker_checkTypeArguments(receiver, s!.candidateForTypeArgumentError,
+      Node_TypeArguments(s!.node) ?? [], true as bool, headMessage);
+    if (application === undefined) operation();
+    else withBackingCandidate(c, application, operation);
   } else if (!IsJsxOpeningFragment(node)) {
     const signaturesWithCorrectTypeArgumentArity = Filter(signatures, (sig: GoPtr<Signature>) =>
       Checker_hasCorrectTypeArgumentArity(receiver, sig, s!.typeArguments));
@@ -1449,6 +1484,7 @@ export function Checker_getTypeArgumentArityError(receiver: GoPtr<Checker>, node
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.reportCannotInvokePossiblyNullOrUndefinedError","kind":"method","status":"implemented","sigHash":"f61c3fb48bd425a9195ac1530c6b60d2bcaa7203fbc537b619e722c4ba31d639","bodyHash":"c5bc6e5e75ede5e2b560c291612a39e4ee924100aaf5abe7ff43d8f1223ce0d6"}
+ * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"Return the diagnostic emitted by the native reporter, so a definitely invalid call can retain that original rather than a related error.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/internal/checker/checker/state.ts::TypeFacts)=>void","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/internal/checker/checker/state.ts::TypeFacts)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>"}
  *
  * Go source:
  * func (c *Checker) reportCannotInvokePossiblyNullOrUndefinedError(node *ast.Node, facts TypeFacts) {
@@ -1459,16 +1495,17 @@ export function Checker_getTypeArgumentArityError(receiver: GoPtr<Checker>, node
  * 		diagnostics.Cannot_invoke_an_object_which_is_possibly_null))
  * }
  */
-export function Checker_reportCannotInvokePossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): void {
-  Checker_error(receiver, node, IfElse((facts & TypeFactsIsUndefined) !== 0,
+export function Checker_reportCannotInvokePossiblyNullOrUndefinedError(receiver: GoPtr<Checker>, node: GoPtr<Node>, facts: TypeFacts): GoPtr<Diagnostic> {
+  return Checker_addDiagnostic(receiver, NewDiagnosticForNode(node, IfElse((facts & TypeFactsIsUndefined) !== 0,
     IfElse((facts & TypeFactsIsNull) !== 0,
       Cannot_invoke_an_object_which_is_possibly_null_or_undefined,
       Cannot_invoke_an_object_which_is_possibly_undefined),
-    Cannot_invoke_an_object_which_is_possibly_null));
+    Cannot_invoke_an_object_which_is_possibly_null)));
 }
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.resolveErrorCall","kind":"method","status":"implemented","sigHash":"dedaeb289deb864b8e3babca1046d72be978d2b689f931b473d5015f31f5ea9b","bodyHash":"19157ce534c80d3694cc276eb280e77f41312491fa3b874f891f87ea9b468805"}
+ * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"R5-23 retains the explicit native result-construction publication owner without changing native checking or caching decisions.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Signature>","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,?packages/tsts/src/internal/checker/checker/literal-creation.ts::LiteralConstructionOwner)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Signature>"}
  *
  * Go source:
  * func (c *Checker) resolveErrorCall(node *ast.Node) *Signature {
@@ -1476,9 +1513,9 @@ export function Checker_reportCannotInvokePossiblyNullOrUndefinedError(receiver:
  * 	return c.unknownSignature
  * }
  */
-export function Checker_resolveErrorCall(receiver: GoPtr<Checker>, node: GoPtr<Node>): GoPtr<Signature> {
+export function Checker_resolveErrorCall(receiver: GoPtr<Checker>, node: GoPtr<Node>, constructionOwner?: LiteralConstructionOwner): GoPtr<Signature> {
   const c = receiver!;
-  Checker_resolveUntypedCall(receiver, node);
+  Checker_resolveUntypedCall(receiver, node, constructionOwner);
   return c.unknownSignature;
 }
 
@@ -1622,6 +1659,7 @@ export function Checker_invocationErrorDetails(receiver: GoPtr<Checker>, errorTa
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.invocationError","kind":"method","status":"implemented","sigHash":"a45a023459755f491899dc36253bce0dc97596689e0f617740fcbd053cc81577","bodyHash":"a187caddba84169f93050068f31d8ddd6240d7f9521d99e9259436acdb17ebfc"}
+ * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"Expose the original only when actually emitted; the existing invocation reporter and recovery are unchanged.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>,packages/tsts/src/internal/checker/types.ts::SignatureKind,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>)=>void","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/spine.ts::Node>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>,packages/tsts/src/internal/checker/types.ts::SignatureKind,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>"}
  *
  * Go source:
  * func (c *Checker) invocationError(errorTarget *ast.Node, apparentType *Type, kind SignatureKind, relatedInformation *ast.Diagnostic) {
@@ -1633,13 +1671,14 @@ export function Checker_invocationErrorDetails(receiver: GoPtr<Checker>, errorTa
  * 	c.invocationErrorRecovery(apparentType, kind, diagnostic)
  * }
  */
-export function Checker_invocationError(receiver: GoPtr<Checker>, errorTarget: GoPtr<Node>, apparentType: GoPtr<Type>, kind: SignatureKind, relatedInformation: GoPtr<Diagnostic>): void {
+export function Checker_invocationError(receiver: GoPtr<Checker>, errorTarget: GoPtr<Node>, apparentType: GoPtr<Type>, kind: SignatureKind, relatedInformation: GoPtr<Diagnostic>): GoPtr<Diagnostic> {
   const diagnostic = Checker_invocationErrorDetails(receiver, errorTarget, apparentType, kind);
   if (relatedInformation !== undefined) {
     Diagnostic_AddRelatedInfo(diagnostic, relatedInformation);
   }
-  Checker_addDiagnostic(receiver, diagnostic);
+  const emitted = Checker_addDiagnostic(receiver, diagnostic);
   Checker_invocationErrorRecovery(receiver, apparentType, kind, diagnostic);
+  return emitted;
 }
 
 /**
@@ -1981,6 +2020,7 @@ export function Checker_produceDeferredDiagnostics(receiver: GoPtr<Checker>): vo
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::method::Checker.addErrorOrSuggestion","kind":"method","status":"implemented","sigHash":"3a4023d03174daef90494da78c235989d9c89eb87726ac6c3715a9f78a03fa5f","bodyHash":"51824774258eba7a3a28e813e5f4b33fc3b86049b9d680d9e4629b7cd004e1d7"}
+ * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"Transport only the same actually emitted original error Diagnostic through the existing native helper; a suggestion, suppressed error or absent producer returns no cause.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/scalars.ts::bool,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>)=>void","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/scalars.ts::bool,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/diagnostic.ts::Diagnostic>"}
  *
  * Go source:
  * func (c *Checker) addErrorOrSuggestion(isError bool, diagnostic *ast.Diagnostic) {
@@ -1993,14 +2033,15 @@ export function Checker_produceDeferredDiagnostics(receiver: GoPtr<Checker>): vo
  * 	}
  * }
  */
-export function Checker_addErrorOrSuggestion(receiver: GoPtr<Checker>, isError: bool, diagnostic: GoPtr<Diagnostic>): void {
+export function Checker_addErrorOrSuggestion(receiver: GoPtr<Checker>, isError: bool, diagnostic: GoPtr<Diagnostic>): GoPtr<Diagnostic> {
   if (isError) {
-    Checker_addDiagnostic(receiver, diagnostic);
+    return Checker_addDiagnostic(receiver, diagnostic);
   } else {
     const suggestion = Diagnostic_Clone(diagnostic);
     Diagnostic_SetCategory(suggestion, CategorySuggestion);
     Checker_addSuggestionDiagnostic(receiver, suggestion);
   }
+  return undefined;
 }
 
 /**

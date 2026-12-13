@@ -1,3 +1,5 @@
+import { propertyAccess } from "../services/type-checker-test-support.js";
+import { requireApplicableCallInfo } from "../services/type-checker-test-support.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCompilerSessionFromFiles } from "../index.js";
@@ -10,6 +12,13 @@ import {
   testCoreDeclarations,
   testNoLibCompilerOptions,
 } from "./source-provider-test-support.js";
+import type { ResolvedSourcePropertyAccessInfo } from "../services/type-checker.js";
+
+// The member arm of a property access's result. Nothing stays nothing; the other arm is not expected in this file.
+function memberAccess(info: ResolvedSourcePropertyAccessInfo | undefined): Extract<ResolvedSourcePropertyAccessInfo, { readonly kind: "member" }> | undefined {
+  if (info === undefined || info.kind === "member") return info;
+  throw new Error("A member access was expected.");
+}
 
 test("provider overloads retain the exact checker-selected signature identity", () => {
   const moduleSpecifier = "@test/overloads.js";
@@ -45,7 +54,7 @@ test("provider overloads retain the exact checker-selected signature identity", 
     calls.map((call) =>
       checked.sourceFacts?.getFact(
         source.checker.getSignatureDeclaration(
-          source.checker.getResolvedCallInfo(call)?.selectedSignature,
+          requireApplicableCallInfo(source.checker.getResolvedCallInfo(call))?.selection.application.instantiatedSignature,
         ),
         providerVirtualDeclarationFactKey,
       )?.signatureId),
@@ -54,7 +63,7 @@ test("provider overloads retain the exact checker-selected signature identity", 
   assert.deepEqual(
     calls.map((call) =>
       source.checker.typeToString(
-        source.checker.getResolvedCallInfo(call)?.sourceResultType,
+        requireApplicableCallInfo(source.checker.getResolvedCallInfo(call))?.resultType,
       )),
     ["number", "string"],
   );
@@ -112,7 +121,7 @@ test("provider enum and namespace members retain exact declaration identities", 
   );
   assert.deepEqual(
     properties.map((property) => {
-      const selected = source.checker.getResolvedPropertyAccessInfo(property);
+      const selected = memberAccess(propertyAccess(source.checker, property));
       const fact = checked.sourceFacts?.getFact(
         selected?.selectedDeclaration,
         providerVirtualDeclarationFactKey,
@@ -130,7 +139,7 @@ test("provider enum and namespace members retain exact declaration identities", 
     source.ast.children,
     source.ast.is.IsCallExpression,
   )[0];
-  const signature = source.checker.getResolvedCallInfo(call)?.selectedSignature;
+  const signature = requireApplicableCallInfo(source.checker.getResolvedCallInfo(call))?.selection.application.instantiatedSignature;
   assert.equal(
     checked.sourceFacts?.getFact(
       source.checker.getSignatureDeclaration(signature),
@@ -181,21 +190,60 @@ test("provider rest parameters retain one declared parameter across effective ar
     source.ast.children,
     source.ast.is.IsCallExpression,
   )[0];
-  const call = source.checker.getResolvedCallInfo(callNode);
-  assert.equal(call?.sourceSelectedSignatureParameters.length, 1);
-  assert.equal(call?.sourceSelectedSignatureParameters[0]?.parameterName, "actions");
-  assert.equal(call?.sourceSelectedSignatureParameters[0]?.rest, true);
+  const call = requireApplicableCallInfo(source.checker.getResolvedCallInfo(callNode));
+  assert.equal(call?.selection.parameters.length, 1);
+  assert.equal(call?.selection.parameters[0]?.parameterName, "actions");
+  assert.equal(call?.selection.parameters[0]?.rest, true);
   assert.deepEqual(
-    call?.sourceArgumentBindings.map((binding) => [
+    call?.selection.arguments.values.map((binding) => [
       binding.sourceArgumentIndex,
-      binding.sourceParameterIndex,
-      binding.sourceParameterForm,
+      binding.parameterIndex,
+      binding.parameterForm,
     ]),
     [
       [0, 0, "rest-element"],
       [1, 0, "rest-element"],
     ],
   );
+});
+
+test("provider bigint literal declarations preserve adjacent types through generic defaults and signatures", () => {
+  const model: ProviderDeclarationModel = {
+    moduleSpecifier: "@test/exact-literals.js",
+    providerModuleId: "Test.ExactLiterals",
+    exports: [{
+      id: "Exact",
+      name: "Exact",
+      kind: "type",
+      typeParameters: [{
+        name: "Value",
+        constraints: [{ kind: "bigint" }],
+        defaultType: { kind: "bigint-literal", value: "9007199254740993" },
+      }],
+      type: { kind: "type-parameter", name: "Value" },
+    }, {
+      id: "read",
+      name: "read",
+      kind: "function",
+      signatures: [{
+        id: "read()",
+        parameters: [],
+        returnType: { kind: "bigint-literal", value: "9007199254740993" },
+      }],
+    }],
+  };
+  assertNoDiagnostics(providerProgram(model, [
+    'import { read, type Exact } from "@test/exact-literals.js";',
+    "const value: Exact = read();",
+    "const same: 9007199254740993n = value;",
+    "const negative: Exact<-9223372036854775808n> = -9223372036854775808n;",
+  ].join("\n")));
+  const rejected = providerProgram(model, [
+    'import { read } from "@test/exact-literals.js";',
+    "const different: 9007199254740992n = read();",
+  ].join("\n"));
+  assert.equal(rejected.diagnostics.length, 1);
+  assert.match(rejected.diagnostics.map(Diagnostic_String).join("\n"), /9007199254740993n/);
 });
 
 function providerProgram(model: ProviderDeclarationModel, source: string) {

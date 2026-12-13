@@ -1,6 +1,7 @@
 import type { ProviderVirtualDeclarationFact } from "./facts.js";
 import type { ProviderVirtualModuleArtifact } from "./host.js";
 import type { ProviderRenderedFunctionSignature } from "./provider-callable-signatures.js";
+import type { ProviderRenderedSourcePrimitive } from "./provider-source-primitives.js";
 import { encodeIdentityTuple } from "./identity-tuple.js";
 
 export const providerVirtualInternalRoot = "tsts-provider://tsts-internal/";
@@ -14,8 +15,12 @@ export const providerVirtualCompilerMetadataLookup: unique symbol = Symbol("tsts
 export const providerVirtualStructuredTypeDemand: unique symbol = Symbol("tsts.provider.structuredTypeDemand");
 
 export interface ProviderVirtualCompilerMetadata {
-  readonly directDeclarationIds: readonly string[];
+  readonly directDeclarations: readonly {
+    readonly id: string;
+    readonly localName: string;
+  }[];
   readonly renderedFunctionSignatures: readonly ProviderRenderedFunctionSignature[];
+  readonly renderedSourcePrimitives: readonly ProviderRenderedSourcePrimitive[];
 }
 
 interface ProviderTypeFamilyVariantIdentity {

@@ -5,14 +5,20 @@ export type ExtensionFactSubject = object;
 import type { GoPtr } from "../go/compat.js";
 import type { Context } from "../go/context.js";
 import { SourceFile_FileName, type SourceFile } from "../internal/ast/ast.js";
+import type { Diagnostic } from "../internal/ast/diagnostic.js";
+import type { Symbol } from "../internal/ast/symbol.js";
 import type { Program } from "../internal/compiler/program.js";
+import { createCheckerDiagnosticPublication } from "../services/diagnostic-run-members.js";
 import {
   createSourceProgramQueries,
   type SourceProgramQueries,
 } from "./source-program.js";
 import type { ArgumentPassingMode } from "./argument-passing.js";
 import { isArgumentPassingMode } from "./argument-passing.js";
+import { isProviderWellKnownSymbolName, type ProviderWellKnownSymbolName } from "./provider-well-known-symbols.js";
+export type { ProviderWellKnownSymbolName } from "./provider-well-known-symbols.js";
 import type { ProviderVirtualDeclarationFact, SourcePrimitiveKind } from "./facts.js";
+import { providerVirtualDeclarationFactKey } from "./facts.js";
 import {
   defineExtensionFactKey,
   formatExtensionFactKeyForDisplay,
@@ -56,6 +62,7 @@ import {
   renderProviderFunctionSignatureMarker,
   type ProviderRenderedFunctionSignature,
 } from "./provider-callable-signatures.js";
+import { renderProviderSourcePrimitiveMarker, type ProviderRenderedSourcePrimitive, type ProviderSourcePrimitiveAnnotation } from "./provider-source-primitives.js";
 import {
   assertProviderAncillaryAggregateScalarCodeUnits,
   assertProviderBoundaryString,
@@ -192,6 +199,14 @@ type HostOwnedExtensionDiagnostic = ExtensionDiagnostic;
 
 interface ExtensionOwnerAuthority {
   readonly stack: string[];
+  /**
+   * Provenance of one provider registration call; it grants nothing and is not "who is acting" (that is `stack`).
+   * One writer: ExtensionHost's #registerSourceDeclarationProviderForExtension sets it to the extension id it has
+   * just checked, for the one registry call it makes, and restores what was there. One reader: the provider
+   * registry's registration takes it and clears it as its first act, before it reads anything of the provider.
+   * Null at every other time.
+   */
+  pendingRegistrarExtensionId: string | null;
 }
 
 interface ExtensionFactMutation {
@@ -292,6 +307,7 @@ export interface CompilerExtension {
   readonly identity: CompilerExtensionIdentity;
   readonly dependencies?: ExtensionDependencySpec;
   readonly initialize?: (context: ExtensionInitializeContext) => void;
+  readonly providerExportMaterialized?: (context: ProviderExportMaterializationContext) => void;
   readonly analyzeSource?: (context: SourceAnalysisContext) => void;
 }
 
@@ -336,6 +352,13 @@ export interface SourceAnalysisContext {
   readonly facts: SourceAnalysisFactAccess;
   readonly factResolver: SourceAnalysisFactResolver;
   readonly diagnostics: ExtensionDiagnosticWriter;
+}
+
+export interface ProviderExportMaterializationContext {
+  readonly symbol: Symbol;
+  readonly declaration: ProviderVirtualDeclarationFact;
+  readonly sourcePrimitives: readonly ProviderSourcePrimitiveAnnotation[];
+  readonly facts: Pick<SourceAnalysisFactAccess, "set">;
 }
 
 export interface ExtensionInitializeContext {
@@ -467,21 +490,6 @@ export type ProviderPropertyName =
   | { readonly kind: "number-literal"; readonly value: number }
   | { readonly kind: "well-known-symbol"; readonly name: ProviderWellKnownSymbolName };
 
-export type ProviderWellKnownSymbolName =
-  | "asyncIterator"
-  | "hasInstance"
-  | "isConcatSpreadable"
-  | "iterator"
-  | "match"
-  | "matchAll"
-  | "replace"
-  | "search"
-  | "species"
-  | "split"
-  | "toPrimitive"
-  | "toStringTag"
-  | "unscopables";
-
 export interface ProviderTypeParameterDeclaration {
   readonly name: string;
   readonly constraints?: readonly ProviderTypeExpression[];
@@ -515,6 +523,7 @@ export type ProviderTypeExpression =
       readonly typeParameters?: readonly ProviderTypeParameterDeclaration[];
     }
   | { readonly kind: "literal"; readonly value: string | number | boolean | null }
+  | { readonly kind: "bigint-literal"; readonly value: string }
   | { readonly kind: "provider-ref"; readonly moduleSpecifier: string; readonly exportName: string; readonly localName?: string; readonly namespaceImport?: string; readonly typeArguments?: readonly ProviderTypeExpression[] };
 
 export interface ProviderParameterDeclaration {
@@ -529,6 +538,7 @@ export interface ProviderParameterDeclaration {
 export interface ProviderSignatureDeclaration {
   readonly id: string;
   readonly name?: string;
+  readonly accessibility?: "public" | "protected" | "protected-internal";
   readonly parameters: readonly ProviderParameterDeclaration[];
   readonly returnType?: ProviderTypeExpression;
   readonly typeParameters?: readonly ProviderTypeParameterDeclaration[];
@@ -613,6 +623,11 @@ export interface ProviderVirtualDeclarationDocument {
   readonly moduleSpecifier: string;
   readonly providerModuleId: string;
   readonly provider: ProviderIdentity;
+  /**
+   * The id of the extension whose initializer registered `provider`; null when the embedding host registered it
+   * directly. An extension id may be the empty string: compare with null, never by truthiness.
+   */
+  readonly registrarExtensionId: string | null;
   readonly declarationModel: ProviderDeclarationModel;
   readonly sourceText: string;
   readonly readOnly: true;
@@ -634,6 +649,8 @@ export interface SourceDeclarationProvider {
 
 interface RegisteredSourceDeclarationProvider {
   readonly identity: ProviderIdentity;
+  /** The extension whose initializer made this registration; null for the embedding host. Written once, here. */
+  readonly registrarExtensionId: string | null;
   readonly declarationMaterialization: SourceDeclarationMaterializationMode;
   readonly ownsModule: SourceDeclarationProvider["ownsModule"];
   readonly resolveModule: SourceDeclarationProvider["resolveModule"];
@@ -650,6 +667,7 @@ export interface ExtendedProgram<TProgram extends object = object> {
 
 export const extensionHostSetFact: unique symbol = Symbol("tsts.extensionHost.setFact");
 export const extensionHostRunSourceAnalysis: unique symbol = Symbol("tsts.extensionHost.runSourceAnalysis");
+export const extensionHostProviderExportMaterialized: unique symbol = Symbol("tsts.extensionHost.providerExportMaterialized");
 
 export interface AttachExtensionHostToProgramOptions {
   readonly bindCompilerProgram?: boolean;
@@ -691,7 +709,7 @@ export class ExtensionDiagnosticStore {
         diagnosticRanges: new Map(),
         savepoints: [],
         savepointStates: new WeakMap(),
-        ownerAuthority: { stack: [] },
+        ownerAuthority: { stack: [], pendingRegistrarExtensionId: null },
         rangesSealed: false,
       };
       this.#ownerId = undefined;
@@ -1852,7 +1870,16 @@ export class ProviderRegistry {
     this.#materializationRound = materializationRound;
   }
 
+  /**
+   * The one registration. Who asked is taken first: the id the host left pending for this call (an extension's
+   * checked initializer capability), or null when the embedding host calls directly. It is cleared as it is taken,
+   * so nothing this call runs, a getter of the provider included, and no call nested in it can see it. A provider
+   * object that is registered stays as it was registered: the call returns before any record is made.
+   */
   registerSourceDeclarationProvider(provider: SourceDeclarationProvider): boolean {
+    const authority = getDiagnosticStoreOwnerAuthority(this.#diagnostics);
+    const registrarExtensionId = authority.pendingRegistrarExtensionId;
+    authority.pendingRegistrarExtensionId = null;
     this.#assertHostOwnedRegistration("source declaration provider");
     if (this.#sourceDeclarationProviderRegistrations.has(provider)) {
       return true;
@@ -1861,7 +1888,7 @@ export class ProviderRegistry {
       this.#diagnostics.append(createRegistrationClosedDiagnostic("source declaration provider"));
       return false;
     }
-    const registration = snapshotSourceDeclarationProviderRegistration(provider);
+    const registration = snapshotSourceDeclarationProviderRegistration(provider, registrarExtensionId);
     if (registration.kind === "invalid") {
       this.#diagnostics.append(createHostDiagnostic({
         extensionCode: "INVALID_SOURCE_DECLARATION_PROVIDER",
@@ -2395,6 +2422,7 @@ export class ProviderRegistry {
     const artifactDeclarationModel = freezeProviderDeclarationModel(canonicalizeProviderAbiModel(declarationModel));
     const candidate = Object.freeze({
       providerIdentity: owner.provider.identity,
+      registrarExtensionId: owner.provider.registrarExtensionId,
       resolution,
       materialization: declarationRequest.materialization,
       declarationModel,
@@ -3263,6 +3291,7 @@ export class ProviderRegistry {
         moduleSpecifier: ownerResolution.moduleSpecifier,
         providerModuleId: ownerResolution.providerModuleId,
         provider: plan.candidate.providerIdentity,
+        registrarExtensionId: plan.candidate.registrarExtensionId,
         declarationModel: plan.declarationModel,
         sourceText,
         readOnly: true,
@@ -3429,6 +3458,7 @@ export class ProviderRegistry {
       moduleSpecifier: candidate.resolution.moduleSpecifier,
       providerModuleId: candidate.resolution.providerModuleId,
       provider: candidate.providerIdentity,
+      registrarExtensionId: candidate.registrarExtensionId,
       declarationModel,
       sourceText,
       readOnly: true,
@@ -3694,9 +3724,21 @@ export class ExtensionHost {
   readonly #mutationAttemptStack: HostMutationAttempt[] = [];
   readonly #ownerAuthority: ExtensionOwnerAuthority;
   #program: object;
-  #compilerContext: SourceProgramQueries | undefined;
+  #compilerContext: {
+    readonly queries: SourceProgramQueries;
+    readonly publication: ReturnType<typeof createCheckerDiagnosticPublication>;
+  } | undefined;
   #sourceAnalysisState: "pending" | "running" | "completed" | "failed" = "pending";
   #semanticFinalizationState: "open" | "finalized" | "failed" = "open";
+  #checkerSessionTerminal = false;
+
+  get checkerSessionTerminal(): boolean {
+    return this.#checkerSessionTerminal;
+  }
+
+  terminateCheckerSession(): void {
+    this.#checkerSessionTerminal = true;
+  }
 
   [extensionHostSetFact]<T>(
     subject: ExtensionFactSubject,
@@ -3705,6 +3747,43 @@ export class ExtensionHost {
     evidence: readonly ExtensionEvidence[] = [],
   ): ExtensionFactWriteResult {
     return this.facts[factStoreSetForHost](subject, key, value, evidence);
+  }
+
+  [extensionHostProviderExportMaterialized](symbol: Symbol, sourcePrimitives: readonly ProviderSourcePrimitiveAnnotation[]): void {
+    if (this.#semanticFinalizationState !== "open") {
+      throw new Error("Provider exports must materialize before semantic finalization.");
+    }
+    const declaration = this.facts.get(symbol, providerVirtualDeclarationFactKey);
+    if (declaration?.exportId === undefined || declaration.memberId !== undefined) {
+      throw new Error("Provider export materialization requires its published exact export identity.");
+    }
+    for (const extension of this.#extensions) {
+      const materialized = extension.providerExportMaterialized;
+      if (materialized === undefined) continue;
+      const attempt = this.#beginFactAttempt();
+      try {
+        const capabilities = this.#getOwnerCapabilities(extension.identity.id);
+        runWithExtensionOwnerAuthority(this.#ownerAuthority, extension.identity.id, () => {
+          const scope = createExtensionCapabilityScope();
+          try {
+            const facts = createSourceAnalysisFactAccess(capabilities.facts, scope);
+            materialized(Object.freeze({
+              symbol,
+              declaration,
+              sourcePrimitives: Object.freeze(sourcePrimitives.map(annotation => Object.freeze({ ...annotation }))),
+              facts: Object.freeze({ set: facts.set }),
+            }));
+          } finally {
+            revokeExtensionCapabilityScope(scope);
+          }
+        });
+        this.#commitFactAttempt(attempt);
+      } catch (error) {
+        const settledError = this.#rollbackFactAttemptsAfterFailure(error, attempt);
+        this.#failSemanticFinalization();
+        throw settledError;
+      }
+    }
   }
 
   constructor(program: object, options: ExtensionHostOptions = {}) {
@@ -3820,10 +3899,15 @@ export class ExtensionHost {
     provider: SourceDeclarationProvider,
   ): boolean {
     this.#assertRegistrationOwner(extensionId, "source declaration provider");
-    return runWithoutExtensionOwnerAuthority(
-      this.#ownerAuthority,
-      () => this.providers.registerSourceDeclarationProvider(provider),
-    );
+    return runWithoutExtensionOwnerAuthority(this.#ownerAuthority, () => {
+      const previous = this.#ownerAuthority.pendingRegistrarExtensionId;
+      this.#ownerAuthority.pendingRegistrarExtensionId = extensionId;
+      try {
+        return this.providers.registerSourceDeclarationProvider(provider);
+      } finally {
+        this.#ownerAuthority.pendingRegistrarExtensionId = previous;
+      }
+    });
   }
 
   #failSemanticFinalization(): void {
@@ -4142,17 +4226,27 @@ export class ExtensionHost {
   }
 
   getCompilerQueryContext(context?: Context): SourceProgramQueries {
-    if (this.#compilerContext !== undefined) {
-      return this.#compilerContext;
-    }
+    return this.#sourceQueries(context).queries;
+  }
+
+  publishCheckedSource(diagnostics: readonly GoPtr<Diagnostic>[], context?: Context) {
+    if (!this.finalized) throw new Error("Checker diagnostics require finalized source semantics.");
+    const { queries, publication } = this.#sourceQueries(context);
+    return { source: queries, diagnostics: publication.publish(diagnostics) };
+  }
+
+  #sourceQueries(context: Context | undefined) {
+    if (this.#compilerContext !== undefined) return this.#compilerContext;
     const program = this.#program as GoPtr<Program>;
-    this.#compilerContext = createSourceProgramQueries(program, {
+    const publication = createCheckerDiagnosticPublication();
+    const queries = createSourceProgramQueries(program, {
       ...(context === undefined ? {} : { context }),
+      admitsCheckerDiagnostic: publication.admits,
       includeSourceFile: (sourceFile) =>
         getProviderVirtualArtifactForCompiler(this.providers, SourceFile_FileName(sourceFile))?.kind
         !== "canonical-export-owner",
     });
-    return this.#compilerContext;
+    return this.#compilerContext = { queries, publication };
   }
 
   #getOwnerCapabilities(extensionId: string): {
@@ -4474,6 +4568,8 @@ function snapshotCompilerExtension(extension: CompilerExtension): CompilerExtens
     identity,
     ...(dependencies === undefined ? {} : { dependencies }),
     ...(extension.initialize === undefined ? {} : { initialize: extension.initialize }),
+    ...(extension.providerExportMaterialized === undefined
+      ? {} : { providerExportMaterialized: extension.providerExportMaterialized }),
     ...(extension.analyzeSource === undefined ? {} : { analyzeSource: extension.analyzeSource }),
   });
 }
@@ -5383,6 +5479,7 @@ type SourceDeclarationProviderRegistrationSnapshot =
 
 function snapshotSourceDeclarationProviderRegistration(
   provider: SourceDeclarationProvider,
+  registrarExtensionId: string | null,
 ): SourceDeclarationProviderRegistrationSnapshot {
   try {
     const identity = snapshotProviderIdentity(provider.identity);
@@ -5406,6 +5503,7 @@ function snapshotSourceDeclarationProviderRegistration(
       kind: "valid",
       provider: Object.freeze({
         identity,
+        registrarExtensionId,
         declarationMaterialization,
         ownsModule: (specifier: string, context: ProviderModuleContext) => ownsModule.call(provider, specifier, context),
         resolveModule: (specifier: string, context: ProviderModuleContext) => resolveModule.call(provider, specifier, context),
@@ -5483,6 +5581,7 @@ type ProviderDeclarationLoadOutcome = Exclude<ProviderDeclarationLoadResult, { r
 
 interface ProviderDeclarationCandidate {
   readonly providerIdentity: ProviderIdentity;
+  readonly registrarExtensionId: string | null;
   readonly resolution: ProviderModuleResolution;
   readonly materialization: ProviderDeclarationMaterialization;
   readonly declarationModel: ProviderDeclarationModel;
@@ -5726,6 +5825,7 @@ function collectProviderDeclarationReferenceUses(
         case "source-primitive":
         case "type-parameter":
         case "literal":
+        case "bigint-literal":
           return;
         case "source-global":
           for (const typeArgument of type.typeArguments ?? []) {
@@ -6081,9 +6181,16 @@ function providerVirtualCompilerMetadataEqual(
   left: ProviderVirtualCompilerMetadata,
   right: ProviderVirtualCompilerMetadata,
 ): boolean {
-  return left.directDeclarationIds.length === right.directDeclarationIds.length
-    && left.directDeclarationIds.every((id, index) => id === right.directDeclarationIds[index])
-    && providerRenderedFunctionSignaturesEqual(left.renderedFunctionSignatures, right.renderedFunctionSignatures);
+  return left.directDeclarations.length === right.directDeclarations.length
+    && left.directDeclarations.every((declaration, index) =>
+      declaration.id === right.directDeclarations[index]?.id
+      && declaration.localName === right.directDeclarations[index]?.localName)
+    && providerRenderedFunctionSignaturesEqual(left.renderedFunctionSignatures, right.renderedFunctionSignatures)
+    && left.renderedSourcePrimitives.length === right.renderedSourcePrimitives.length
+    && left.renderedSourcePrimitives.every((primitive, index) =>
+      primitive.marker === right.renderedSourcePrimitives[index]?.marker
+      && primitive.exportId === right.renderedSourcePrimitives[index]?.exportId
+      && primitive.primitive === right.renderedSourcePrimitives[index]?.primitive);
 }
 
 function providerDeclarationMaterializationEquals(
@@ -6122,8 +6229,9 @@ function renderProviderDeclarationModel(model: ProviderDeclarationModel, options
       [...(options.exactImports ?? new Map())].map(([key, binding]) => [key, binding.localName]),
     ),
     exactImportsInTypePositions: options.exactImportsInTypePositions === true,
-    directDeclarationIds: new Set(),
+    directDeclarations: new Map(),
     renderedFunctionSignatures: [],
+    renderedSourcePrimitives: [],
   };
   const hasDirectDeclarations = model.exports.some((declaration) =>
     !canonicalLocalNameByExportName.has(getProviderSourceExportName(declaration)));
@@ -6217,8 +6325,10 @@ function renderProviderDeclarationModel(model: ProviderDeclarationModel, options
 
 function snapshotProviderVirtualCompilerMetadata(context: ProviderRenderContext): ProviderVirtualCompilerMetadata {
   return Object.freeze({
-    directDeclarationIds: Object.freeze([...context.directDeclarationIds]),
+    directDeclarations: Object.freeze([...context.directDeclarations].map(([id, localName]) =>
+      Object.freeze({ id, localName }))),
     renderedFunctionSignatures: Object.freeze([...context.renderedFunctionSignatures]),
+    renderedSourcePrimitives: Object.freeze([...context.renderedSourcePrimitives]),
   });
 }
 
@@ -6247,8 +6357,9 @@ interface ProviderRenderContext {
   readonly typeFamilyVariantByProviderRefKey: ReadonlyMap<string, ProviderExportDeclaration>;
   readonly exactImportLocalNameByProviderRefKey: ReadonlyMap<string, string>;
   readonly exactImportsInTypePositions: boolean;
-  readonly directDeclarationIds: Set<string>;
+  readonly directDeclarations: Map<string, string>;
   readonly renderedFunctionSignatures: ProviderRenderedFunctionSignature[];
+  readonly renderedSourcePrimitives: ProviderRenderedSourcePrimitive[];
   readonly declaration?: ProviderExportDeclaration;
   readonly member?: ProviderMemberDeclaration;
 }
@@ -6296,63 +6407,53 @@ function getProviderCanonicalExportLocalName(exportName: string): string {
 }
 
 function renderProviderExportDeclaration(declaration: ProviderExportDeclaration, context: ProviderRenderContext, options: ProviderExportRenderOptions = {}): string {
-  if (context.directDeclarationIds.has(declaration.id)) {
+  if (context.directDeclarations.has(declaration.id)) {
     throw new Error(`Provider declaration identity '${declaration.id}' was rendered more than once in one virtual artifact.`);
   }
-  context.directDeclarationIds.add(declaration.id);
   const declarationContext = withProviderRenderOwner(context, declaration);
   const declarationName = options.localName ?? declaration.name;
+  context.directDeclarations.set(declaration.id, declarationName);
   const exportName = getProviderExportName(declaration);
   const isDefault = exportName === "default" || declaration.exportKind === "default";
-  const canInlineDefault = isDefault && canRenderInlineDefaultProviderExport(declaration.kind);
   const directNamedExport = options.localOnly !== true && !isDefault && exportName === declarationName;
-  const declarationPrefix = directNamedExport
-    ? "export declare "
-    : options.localOnly === true
-      ? "declare "
-      : canInlineDefault
-      ? "export default "
-      : "declare ";
-  const typePrefix = directNamedExport ? "export " : options.localOnly === true ? "" : "";
-  const localTypePrefix = directNamedExport ? "export " : options.localOnly === true ? "" : "";
+  const declarationPrefix = directNamedExport ? "export declare " : "declare ";
+  const typePrefix = directNamedExport ? "export " : "";
   let rendered: string;
   switch (declaration.kind) {
     case "class": {
-      const typeParameters = renderProviderTypeParameters(declaration.typeParameters ?? [], declarationContext);
+      const typeParameters = renderProviderTypeParameters(declaration.typeParameters ?? [], declarationContext, "type");
       rendered = `${declarationPrefix}class ${declarationName}${typeParameters}${renderProviderHeritage(declaration.heritage ?? [], "class", declarationContext)} {\n${renderProviderClassMembers(declaration, declarationContext)}\n}`;
       break;
     }
     case "interface": {
-      const typeParameters = renderProviderTypeParameters(declaration.typeParameters ?? [], declarationContext);
-      rendered = `${canInlineDefault && options.localOnly !== true ? "export default " : localTypePrefix}interface ${declarationName}${typeParameters}${renderProviderHeritage(declaration.heritage ?? [], "interface", declarationContext)} {\n${renderProviderMembers(declaration.members ?? [], declarationContext)}\n}`;
+      const typeParameters = renderProviderTypeParameters(declaration.typeParameters ?? [], declarationContext, "type");
+      rendered = `${typePrefix}interface ${declarationName}${typeParameters}${renderProviderHeritage(declaration.heritage ?? [], "interface", declarationContext)} {\n${renderProviderMembers(declaration.members ?? [], declarationContext)}\n}`;
       break;
     }
     case "function":
-      rendered = renderProviderSignatures(declarationName, declaration.signatures ?? [], declarationContext)
-        .map((signature) => `${canInlineDefault ? "export default " : declarationPrefix}function ${signature}`)
-        .join("\n");
+    case "namespace": {
+      const signatures = renderProviderSignatures("", declaration.signatures ?? [], declarationContext);
+      const members = renderProviderMembers((declaration.members ?? []).map(member =>
+        member.kind === "property" || member.kind === "field" ? { ...member, readonly: true } : member), declarationContext);
+      rendered = `${declarationPrefix}const ${declarationName}: {\n${signatures.map(signature => `  ${signature}`).join("\n")}\n${members}\n};`;
       break;
+    }
     case "type": {
-      const typeParameters = renderProviderTypeParameters(declaration.typeParameters ?? [], declarationContext);
+      const typeParameters = renderProviderTypeParameters(declaration.typeParameters ?? [], declarationContext, "type");
       rendered = `${typePrefix}type ${declarationName}${typeParameters} = ${renderProviderTypeExpression(declaration.type!, declarationContext)};`;
       break;
     }
     case "value":
       rendered = `${declarationPrefix}const ${declarationName}: ${renderProviderTypeExpression(declaration.type!, declarationContext)};`;
       break;
-    case "namespace":
-      rendered = `${declarationPrefix}namespace ${declarationName} {\n${renderProviderNamespaceMembers(declaration.members ?? [], declarationContext)}\n}`;
-      break;
     case "enum":
       rendered = `${declarationPrefix}enum ${declarationName} {\n${(declaration.members ?? []).map((member) => `  ${renderProviderPropertyName(member.name)},`).join("\n")}\n}`;
       break;
   }
-  if (options.localOnly === true || directNamedExport || canInlineDefault) {
+  if (options.localOnly === true || directNamedExport) {
     return rendered;
   }
-  return isDefault
-    ? `${rendered}\nexport default ${declarationName};`
-    : `${rendered}\nexport { ${declarationName} as ${exportName} };`;
+  return `${rendered}\nexport { ${declarationName} as ${exportName} };`;
 }
 
 function withProviderRenderOwner(
@@ -6485,10 +6586,6 @@ function renderProviderClassMembers(
   return members === "" ? nominalMember : `${nominalMember}\n${members}`;
 }
 
-function renderProviderNamespaceMembers(members: readonly ProviderMemberDeclaration[], context: ProviderRenderContext): string {
-  return members.map((member) => `  ${renderProviderNamespaceMember(member, context)}`).join("\n");
-}
-
 function renderProviderMember(member: ProviderMemberDeclaration, context: ProviderRenderContext): string {
   const memberContext = withProviderRenderOwner(context, context.declaration!, member);
   const staticPrefix = member.static === true ? "static " : "";
@@ -6497,7 +6594,7 @@ function renderProviderMember(member: ProviderMemberDeclaration, context: Provid
   const name = renderProviderPropertyName(member.name);
   switch (member.kind) {
     case "constructor":
-      return renderProviderSignatures("constructor", member.signatures ?? [{ id: member.id, parameters: [] }], memberContext).join("\n  ");
+      return renderProviderSignatures("constructor", member.signatures ?? [{ id: member.id, parameters: [] }], memberContext, true).join("\n  ");
     case "method":
       return renderProviderSignatures(name, member.signatures ?? [], memberContext).map((signature) => `${staticPrefix}${signature}`).join("\n  ");
     case "property":
@@ -6510,29 +6607,6 @@ function renderProviderMember(member: ProviderMemberDeclaration, context: Provid
       }).join("\n  ");
     }
   }
-}
-
-function renderProviderNamespaceMember(member: ProviderMemberDeclaration, context: ProviderRenderContext): string {
-  const memberContext = withProviderRenderOwner(context, context.declaration!, member);
-  const name = renderProviderPropertyName(member.name);
-  switch (member.kind) {
-    case "method":
-      return renderProviderSignatures(name, member.signatures ?? [], memberContext).map((signature) => `export function ${signature}`).join("\n  ");
-    case "property":
-    case "field":
-      return `export const ${name}: ${renderProviderTypeExpression(member.type!, memberContext)};`;
-    case "constructor":
-    case "indexer":
-      return failUnsupportedProviderNamespaceMember(member);
-  }
-}
-
-function failUnsupportedProviderNamespaceMember(member: ProviderMemberDeclaration): never {
-  throw new Error(`Unsupported provider namespace member kind '${member.kind}'.`);
-}
-
-function canRenderInlineDefaultProviderExport(kind: ProviderDeclarationKind): boolean {
-  return kind === "class" || kind === "interface" || kind === "function" || kind === "enum";
 }
 
 function getProviderExportName(declaration: ProviderExportDeclaration): string {
@@ -6570,24 +6644,30 @@ function getProviderPropertyNameText(name: ProviderPropertyName): string {
   }
 }
 
-function renderProviderSignatures(name: string, signatures: readonly ProviderSignatureDeclaration[], context: ProviderRenderContext): readonly string[] {
+function renderProviderSignatures(name: string, signatures: readonly ProviderSignatureDeclaration[], context: ProviderRenderContext, constructor = false): readonly string[] {
   return signatures.map((signature) => {
-    const typeParameters = renderProviderTypeParameters(signature.typeParameters ?? [], context);
+    const typeParameters = renderProviderTypeParameters(signature.typeParameters ?? [], context, "signature");
     const parameters = signature.parameters.map((parameter) => renderProviderParameter(parameter, context)).join(", ");
-    const returnType = name === "constructor" ? "" : `: ${renderProviderTypeExpression(signature.returnType ?? { kind: "void" }, context)}`;
-    return `${name}${typeParameters}(${parameters})${returnType};`;
+    const returnType = constructor ? "" : `: ${renderProviderTypeExpression(signature.returnType ?? { kind: "void" }, context)}`;
+    const accessibility = constructor && (signature.accessibility === "protected" ||
+      signature.accessibility === "protected-internal") ? "protected " : "";
+    return `${accessibility}${name}${typeParameters}(${parameters})${returnType};`;
   });
 }
 
-function renderProviderTypeParameters(typeParameters: readonly ProviderTypeParameterDeclaration[], context: ProviderRenderContext): string {
+function renderProviderTypeParameters(typeParameters: readonly ProviderTypeParameterDeclaration[], context: ProviderRenderContext, scope: "type" | "signature"): string {
   if (typeParameters.length === 0) {
     return "";
   }
   return `<${typeParameters.map((parameter) => {
+    if (scope === "signature" && parameter.variance !== undefined) {
+      throw new Error("Provider signature type parameters cannot declare type variance.");
+    }
+    const variance = parameter.variance === undefined ? "" : parameter.variance === "invariant" ? "in out " : `${parameter.variance} `;
     const constraints = parameter.constraints ?? [];
     const constraintText = constraints.length === 0 ? "" : ` extends ${constraints.map((constraint) => renderProviderTypeExpression(constraint, context)).join(" & ")}`;
     const defaultText = parameter.defaultType === undefined ? "" : ` = ${renderProviderTypeExpression(parameter.defaultType, context)}`;
-    return `${parameter.name}${constraintText}${defaultText}`;
+    return `${variance}${parameter.name}${constraintText}${defaultText}`;
   }).join(", ")}>`;
 }
 
@@ -6631,8 +6711,14 @@ function renderProviderTypeExpressionWorker(type: ProviderTypeExpression, parent
     case "bigint":
     case "object":
       return type.kind;
-    case "source-primitive":
-      return renderSourcePrimitiveType(type.name);
+    case "source-primitive": {
+      if (context.declaration === undefined) {
+        throw new Error("Provider source primitive was rendered without an owning declaration.");
+      }
+      const marker = context.renderedSourcePrimitives.length;
+      context.renderedSourcePrimitives.push(Object.freeze({ marker, exportId: context.declaration.id, primitive: type.name }));
+      return `(${renderProviderSourcePrimitiveMarker(marker)}${renderSourcePrimitiveType(type.name)})`;
+    }
     case "source-global":
       return type.typeArguments === undefined || type.typeArguments.length === 0
         ? `globalThis.${type.name}`
@@ -6662,12 +6748,14 @@ function renderProviderTypeExpressionWorker(type: ProviderTypeExpression, parent
         type,
         marker,
       ));
-      const text = `${renderProviderTypeParameters(type.typeParameters ?? [], context)}(${type.parameters.map((parameter) => renderProviderParameter(parameter, context)).join(", ")}) => ${renderProviderTypeExpression(type.returnType, context)}`;
+      const text = `${renderProviderTypeParameters(type.typeParameters ?? [], context, "signature")}(${type.parameters.map((parameter) => renderProviderParameter(parameter, context)).join(", ")}) => ${renderProviderTypeExpression(type.returnType, context)}`;
       const marked = `(${renderProviderFunctionSignatureMarker(marker)}${text})`;
       return parentPrecedence > providerTypePrecedenceNone ? `(${marked})` : marked;
     }
     case "literal":
       return type.value === null ? "null" : JSON.stringify(type.value);
+    case "bigint-literal":
+      return type.value + "n";
     case "provider-ref":
       const typeArgumentCount = type.typeArguments?.length ?? 0;
       const providerRefKey = getProviderRefKey(type.moduleSpecifier, type.exportName, typeArgumentCount);
@@ -7321,10 +7409,11 @@ function isValidProviderExportDeclaration(value: ProviderExportDeclaration): boo
     && (value.type === undefined || isValidProviderTypeExpression(value.type))
     && (value.typeParameters ?? []).every(isValidProviderTypeParameterDeclaration)
     && (value.heritage ?? []).every(isValidProviderHeritageDeclaration)
-    && (value.signatures ?? []).every(isValidProviderSignatureDeclaration)
+    && (value.signatures ?? []).every(signature =>
+      signature.accessibility === undefined && isValidProviderSignatureDeclaration(signature))
     && (value.kind === "enum"
       ? (value.members ?? []).every(isValidProviderEnumMemberDeclaration)
-      : value.kind === "namespace"
+      : value.kind === "namespace" || value.kind === "function"
         ? (value.members ?? []).every(isValidProviderNamespaceMemberDeclaration)
         : (value.members ?? []).every(isValidProviderMemberDeclaration));
 }
@@ -7340,7 +7429,7 @@ function hasNoUnrenderedProviderExportShape(value: ProviderExportDeclaration): b
     case "interface":
       return noType && noSignatures;
     case "function":
-      return noType && noTypeParameters && noHeritage && noMembers;
+      return noType && noTypeParameters && noHeritage;
     case "type":
       return noHeritage && noMembers && noSignatures;
     case "value":
@@ -7509,7 +7598,7 @@ function isValidProviderExportName(value: ProviderExportDeclaration): boolean {
   if (exportName !== "default" && !isIdentifierText(exportName)) {
     return false;
   }
-  return exportName !== "default" || value.kind !== "type" && value.kind !== "namespace";
+  return true;
 }
 
 function isValidProviderHeritageDeclaration(value: ProviderHeritageDeclaration): boolean {
@@ -7537,6 +7626,7 @@ function hasRequiredProviderExportShape(value: ProviderExportDeclaration): boole
 function isValidProviderMemberDeclaration(value: ProviderMemberDeclaration): boolean {
   return value.id.length > 0
     && (value.kind === "constructor" || isValidProviderPropertyName(value.name))
+    && (value.kind === "constructor" || (value.signatures ?? []).every(signature => signature.accessibility === undefined))
     && hasRequiredProviderMemberShape(value)
     && hasNoUnrenderedProviderMemberShape(value)
     && (value.type === undefined || isValidProviderTypeExpression(value.type))
@@ -7545,6 +7635,7 @@ function isValidProviderMemberDeclaration(value: ProviderMemberDeclaration): boo
 
 function isValidProviderEnumMemberDeclaration(value: ProviderMemberDeclaration): boolean {
   return value.id.length > 0
+    && (value.kind === "property" || value.kind === "field")
     && isValidProviderPropertyName(value.name)
     && value.static !== true
     && value.readonly !== true
@@ -7560,7 +7651,8 @@ function isValidProviderNamespaceMemberDeclaration(value: ProviderMemberDeclarat
     && hasRequiredProviderMemberShape(value)
     && hasNoUnrenderedProviderNamespaceMemberShape(value)
     && (value.type === undefined || isValidProviderTypeExpression(value.type))
-    && (value.signatures ?? []).every(isValidProviderSignatureDeclaration);
+    && (value.signatures ?? []).every(signature =>
+      signature.accessibility === undefined && isValidProviderSignatureDeclaration(signature));
 }
 
 function hasNoUnrenderedProviderMemberShape(value: ProviderMemberDeclaration): boolean {
@@ -7612,6 +7704,8 @@ function hasRequiredProviderMemberShape(value: ProviderMemberDeclaration): boole
 function isValidProviderSignatureDeclaration(value: ProviderSignatureDeclaration): boolean {
   return value.id.length > 0
     && (value.name === undefined || isIdentifierText(value.name))
+    && (value.accessibility === undefined || value.accessibility === "public" ||
+      value.accessibility === "protected" || value.accessibility === "protected-internal")
     && value.parameters.every(isValidProviderParameterDeclaration)
     && (value.returnType === undefined || isValidProviderTypeExpression(value.returnType))
     && (value.typeParameters ?? []).every(isValidProviderTypeParameterDeclaration);
@@ -7664,6 +7758,8 @@ function isValidProviderTypeExpression(value: ProviderTypeExpression): boolean {
         && (value.typeParameters ?? []).every(isValidProviderTypeParameterDeclaration);
     case "literal":
       return typeof value.value !== "number" || Number.isFinite(value.value);
+    case "bigint-literal":
+      return /^(?:0|-?[1-9][0-9]*)$/.test(value.value);
     case "provider-ref":
       return value.moduleSpecifier.length > 0
         && !isHostOwnedProviderVirtualFileName(value.moduleSpecifier)
@@ -7814,6 +7910,7 @@ function hasValidProviderReferenceBindings(type: ProviderTypeExpression, context
     case "source-primitive":
     case "type-parameter":
     case "literal":
+    case "bigint-literal":
       return true;
     case "source-global":
       return (type.typeArguments ?? []).every((typeArgument) => hasValidProviderReferenceBindings(typeArgument, context));
@@ -7878,6 +7975,9 @@ function hasValidProviderValueHeritageReferences(declaration: ProviderExportDecl
 }
 
 function hasValidProviderValueHeritageReference(type: ProviderTypeExpression, context: ProviderDeclarationValidationContext): boolean {
+  if (type.kind === "source-global") {
+    return true;
+  }
   if (type.kind !== "provider-ref") {
     return false;
   }
@@ -7947,6 +8047,7 @@ function hasValidProviderTypeExpressionScope(type: ProviderTypeExpression, scope
     case "object":
     case "source-primitive":
     case "literal":
+    case "bigint-literal":
       return true;
     case "source-global":
       return (type.typeArguments ?? []).every((typeArgument) => hasValidProviderTypeExpressionScope(typeArgument, scope));
@@ -7998,27 +8099,6 @@ function isValidProviderNamespaceMemberName(name: ProviderPropertyName): boolean
     return isIdentifierText(name);
   }
   return name.kind === "identifier" && isIdentifierText(name.text);
-}
-
-function isProviderWellKnownSymbolName(name: string): name is ProviderWellKnownSymbolName {
-  switch (name) {
-    case "asyncIterator":
-    case "hasInstance":
-    case "isConcatSpreadable":
-    case "iterator":
-    case "match":
-    case "matchAll":
-    case "replace":
-    case "search":
-    case "species":
-    case "split":
-    case "toPrimitive":
-    case "toStringTag":
-    case "unscopables":
-      return true;
-    default:
-      return false;
-  }
 }
 
 function isKnownSourcePrimitive(name: SourcePrimitiveKind): boolean {

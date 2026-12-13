@@ -1,8 +1,13 @@
 import type { bool, byte, int, uint } from "../../../go/scalars.js";
+import { admitNativeChecker } from "../resource-admission.js";
 import type { SelectedCallEvidenceTransactionState } from "./selected-call-evidence-transaction.js";
+import type { BackingConstraintEvidenceState } from "./backing-constraint-evidence.js";
+import type { PromiseResolution } from "./iteration-evidence.js";
 import type { GoComparable, GoConstraint, GoMap, GoPtr, GoSeq, GoSlice } from "../../../go/compat.js";
 import { NewGoStructMap } from "../../../go/compat.js";
 import type { Context } from "../../../go/context.js";
+import { GetNodeId } from "../../ast/utilities.js";
+import { LiteralCreation } from "./literal-creation.js";
 import type { Hasher, Uint128 } from "../../../go/github.com/zeebo/xxh3.js";
 import * as xxh3 from "../../../go/github.com/zeebo/xxh3.js";
 import { Uint32, Uint64 } from "../../../go/sync/atomic.js";
@@ -75,10 +80,10 @@ import { keyBuilder_writeByte, keyBuilder_writeInt, keyBuilder_writeString } fro
 import { keyBuilder_hash } from "./support-queries.js";
 import { keyBuilder_writeType, keyBuilder_writeTypes, keyBuilder_writeGenericTypeReferences } from "./types.js";
 import { keyBuilder_writeNode, keyBuilder_writeNodeId } from "./syntax-checking.js";
-import { keyBuilder_writeAlias, keyBuilder_writeSymbol } from "./symbols.js";
+import { keyBuilder_writeAlias, keyBuilder_writePresentAlias, keyBuilder_writeSymbol } from "./symbols.js";
 import { Checker_compareSymbolChainsWorker } from "../symbolaccessibility.js";
 import type { symbolTableID } from "../symbolaccessibility.js";
-import { newFunctionTypeMapper } from "../mapper.js";
+import { newFunctionTypeMapper, newTypeMapper, TypeMapper_Map } from "../mapper.js";
 import { Checker_getTypeArguments, Checker_getUniqueLiteralTypeForTypeParameter, Checker_newSignature, Checker_newTypeParameter } from "./signatures.js";
 import { Checker_evaluateEntity, Checker_initializeChecker, Checker_initializeClosures, Checker_initializeIterationResolvers, Checker_reportUnmeasurableWorker, Checker_reportUnreliableWorker } from "./support.js";
 import { Checker_createNameResolver, Checker_createNameResolverForSuggestion, Checker_createTypeFromGenericGlobalType, Checker_getGlobalStrictFunctionType, Checker_getGlobalTypeAliasResolver, Checker_getGlobalTypeResolver, Checker_getGlobalTypeSymbolResolver, Checker_getGlobalValueSymbolResolver, Checker_newSymbol, Checker_newSymbolEx } from "./symbols.js";
@@ -1219,6 +1224,7 @@ export interface IterationTypesResolver {
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::type::WideningContext","kind":"type","status":"implemented","sigHash":"23d840735d067fc350c9eebb2b38b25af9513c13d1a44b73b671ce03c4ede488","bodyHash":"f99ee40db41e09ed2c8823a81b9d65121842433751990174ad95d60a83a61fb6"}
+ * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"R5-17–18 retain the actual root throughout its native widening contexts so fresh contextual results have an exact root and property-path producer relation.","goSignature":"interface{childContexts:packages/tsts/src/go/compat.ts::GoMap<string,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::WideningContext>>;getChildContext?:(string)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::WideningContext>;parent:packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::WideningContext>;propertyName:string;resolvedProperties:packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/symbol.ts::Symbol>>;siblings:packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>>;widenedTypes:packages/tsts/src/go/compat.ts::GoMap<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>>}","tsSignature":"interface{childContexts:packages/tsts/src/go/compat.ts::GoMap<string,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::WideningContext>>;parent:packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::WideningContext>;propertyName:string;resolvedProperties:packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/ast/symbol.ts::Symbol>>;root:packages/tsts/src/internal/checker/types.ts::Type;siblings:packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>>;widenedTypes:packages/tsts/src/go/compat.ts::GoMap<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>>}"}
  *
  * Go source:
  * WideningContext struct {
@@ -1231,12 +1237,22 @@ export interface IterationTypesResolver {
  * }
  */
 export interface WideningContext {
+  readonly root: Type;
   parent: GoPtr<WideningContext>;
   propertyName: string;
   siblings: GoSlice<GoPtr<Type>>;
   resolvedProperties: GoSlice<GoPtr<Symbol>>;
   childContexts: GoMap<string, GoPtr<WideningContext>>;
   widenedTypes: GoMap<GoPtr<Type>, GoPtr<Type>>;
+}
+
+export function contextWideningKey(root: Type, path: readonly string[], source: Type): string | undefined {
+  let original = source;
+  while (original.derivation?.kind === "regular-of" || original.derivation?.kind === "widened-from")
+    original = original.derivation.source;
+  const literal = LiteralCreation.read(original);
+  if (literal === undefined) return undefined;
+  return JSON.stringify([String(root.id), path, String(GetNodeId(literal.node)), literal.mode]);
 }
 
 /**
@@ -1325,7 +1341,7 @@ export let nextCheckerID: Uint32 = new Uint32();
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::type::Checker","kind":"type","status":"implemented","sigHash":"e4967269fbe71279dee2e723a062b8b622327a2bcc4a9a6ef1d5a2445b4d0a13","bodyHash":"8aab79756b2cdc4b710a0bc8e9882716aa7b86edf09b3586aab083c9e6c9a6d5"}
- * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"Retain one target-neutral transactional journal on the owning checker so overload selection publishes exact source evidence atomically with the canonical TS-Go signature cache.","goSignatureHash":"sha256:f666d9aff0841e40ecb7aa8984e27a1e1836e4505fc625965ee7566e3fbc0ca2","tsSignatureHash":"sha256:eaf5a138bd46171eaeec6a85b59558a2813c00f1a2c1f6f17dcafaf7852f55ec"}
+ * @tsgo-override {"category":"extension-host","allow":["signature"],"reason":"The native promised-type cache stores the selected method and fulfillment role together with its original type instead of discarding them on a warm lookup. Retain the target-neutral journal, backing constraints and R5-17–18 actual context-widening producer relation on the owning checker; immutable numeric producer identity replaces query registration, and native arena retention is unnecessary for stable JS objects.","goSignatureHash":"sha256:f666d9aff0841e40ecb7aa8984e27a1e1836e4505fc625965ee7566e3fbc0ca2","tsSignatureHash":"sha256:0f8b529ccd1e02b89a1b0809133f228adfd916df0e07a9f7a8fc7e7d48d62499"}
  *
  * Go source:
  * Checker struct {
@@ -1649,7 +1665,8 @@ export let nextCheckerID: Uint32 = new Uint32();
  */
 export interface Checker {
   selectedCallEvidenceTransactionState: SelectedCallEvidenceTransactionState | undefined;
-  id: uint;
+  backingConstraintEvidenceState?: BackingConstraintEvidenceState;
+  readonly id: uint;
   program: Program;
   compilerOptions: GoPtr<CompilerOptions>;
   files: GoSlice<GoPtr<SourceFile>>;
@@ -1700,6 +1717,8 @@ export interface Checker {
   thisExpandoLocations: GoMap<GoPtr<Symbol>, GoPtr<Node>>;
   subtypeReductionCache: GoMap<CacheHashKey, GoSlice<GoPtr<Type>>>;
   cachedTypes: GoMap<CachedTypeKey, GoPtr<Type>>;
+  promisedTypes?: Map<Type, PromiseResolution>;
+  contextWidened?: Map<string, Type>;
   cachedSignatures: GoMap<CachedSignatureKey, GoPtr<Signature>>;
   undefinedProperties: GoMap<string, GoPtr<Symbol>>;
   narrowedTypes: GoMap<NarrowedTypeKey, GoPtr<Type>>;
@@ -1729,8 +1748,6 @@ export interface Checker {
   propertiesTypes: GoMap<PropertiesTypesKey, GoPtr<Type>>;
   diagnostics: DiagnosticsCollection;
   suggestionDiagnostics: DiagnosticsCollection;
-  symbolArena: Arena<Symbol>;
-  signatureArena: Arena<Signature>;
   indexInfoArena: Arena<IndexInfo>;
   mergedSymbols: GoMap<GoPtr<Symbol>, GoPtr<Symbol>>;
   factory: NodeFactory;
@@ -2224,8 +2241,7 @@ function newDiagnosticsCollection(): DiagnosticsCollection {
 export function NewChecker(program: Program, tracer: GoPtr<Tracer>): [GoPtr<Checker>, GoPtr<Mutex>] {
   program.BindSourceFiles();
 
-  const checker = {} as Checker;
-  checker.id = nextCheckerID.Add(1);
+  const checker = { id: nextCheckerID.Add(1) } as Checker;
   checker.TypeCount = 0;
   checker.SymbolCount = 0;
   checker.TotalInstantiationCount = 0;
@@ -2307,8 +2323,6 @@ export function NewChecker(program: Program, tracer: GoPtr<Tracer>): [GoPtr<Chec
   checker.reverseHomomorphicMappedCache = NewGoStructMap();
   checker.iterationTypesCache = NewGoStructMap();
   checker.markerTypes = newCheckerSet<GoPtr<Type>>();
-  checker.symbolArena = newArena<Symbol>();
-  checker.signatureArena = newArena<Signature>();
   checker.indexInfoArena = newArena<IndexInfo>();
   checker.undefinedSymbol = Checker_newSymbol(checker, SymbolFlagsProperty, "undefined");
   checker.argumentsSymbol = Checker_newSymbol(checker, SymbolFlagsProperty, "arguments");
@@ -2431,10 +2445,10 @@ export function NewChecker(program: Program, tracer: GoPtr<Tracer>): [GoPtr<Chec
   checker.markerSubTypeForCheck = Checker_newTypeParameter(checker, undefined);
   Type_AsTypeParameter(checker.markerSubTypeForCheck)!.constraint = checker.markerSuperTypeForCheck;
   checker.noTypePredicate = { kind: TypePredicateKindIdentifier, parameterIndex: 0 as int, parameterName: "<<unresolved>>", t: checker.anyType };
-  checker.anySignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.anyType, undefined, 0);
-  checker.unknownSignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.errorType, undefined, 0);
-  checker.resolvingSignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.anyType, undefined, 0);
-  checker.silentNeverSignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.silentNeverType, undefined, 0);
+  checker.anySignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.anyType, undefined, 0, undefined);
+  checker.unknownSignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.errorType, undefined, 0, undefined);
+  checker.resolvingSignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.anyType, undefined, 0, undefined);
+  checker.silentNeverSignature = Checker_newSignature(checker, SignatureFlagsNone, undefined, [], undefined, [], checker.silentNeverType, undefined, 0, undefined);
   checker.cachedArgumentsReferenced = new globalThis.Map();
   checker.enumNumberIndexInfo = { keyType: checker.numberType, valueType: checker.stringType, isReadonly: true, declaration: undefined, indexSymbol: undefined, components: [] };
   checker.anyBaseTypeIndexInfo = { keyType: checker.stringType, valueType: checker.anyType, isReadonly: false, declaration: undefined, indexSymbol: undefined, components: [] };
@@ -3847,6 +3861,7 @@ export function getTemplateTypeKey(texts: GoSlice<string>, types: GoSlice<GoPtr<
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::func::getConditionalTypeKey","kind":"func","status":"implemented","sigHash":"9b3e2d5b37ddb9e6dbeb9a1213512254dd56df13cbc3d1e3c256c9fc7a1932f8","bodyHash":"459ab74ac49c3a8ad555511191dac749a3324ce8f80437fd26245a9093e324ab"}
+ * @tsgo-override {"category":"runtime-performance","allow":["body","signature"],"reason":"Charge the actual key operands through their owning checker before hashing without changing the canonical key.","goSignature":"func(packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::TypeAlias>,packages/tsts/src/go/scalars.ts::bool)=>packages/tsts/src/internal/checker/checker/state.ts::CacheHashKey","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::TypeAlias>,packages/tsts/src/go/scalars.ts::bool)=>packages/tsts/src/internal/checker/checker/state.ts::CacheHashKey"}
  *
  * Go source:
  * func getConditionalTypeKey(typeArguments []*Type, alias *TypeAlias, forConstraint bool) CacheHashKey {
@@ -3859,10 +3874,18 @@ export function getTemplateTypeKey(texts: GoSlice<string>, types: GoSlice<GoPtr<
  * 	return b.hash()
  * }
  */
-export function getConditionalTypeKey(typeArguments: GoSlice<GoPtr<Type>>, alias: GoPtr<TypeAlias>, forConstraint: bool): CacheHashKey {
+export function getConditionalTypeKey(checker: GoPtr<Checker>, typeArguments: GoSlice<GoPtr<Type>>, alias: GoPtr<TypeAlias>, forConstraint: bool): CacheHashKey {
+  admitNativeChecker(checker, "work", 2 + typeArguments.length);
   const b: keyBuilder = { h: xxh3.New() as unknown as Hasher };
   keyBuilder_writeTypes(b, typeArguments);
-  keyBuilder_writeAlias(b, alias);
+  if (alias === undefined) {
+    keyBuilder_writeAlias(b, alias);
+  } else {
+    admitNativeChecker(checker, "work", 2);
+    const aliasArguments = alias.typeArguments;
+    admitNativeChecker(checker, "work", aliasArguments.length);
+    keyBuilder_writePresentAlias(b, alias.symbol, aliasArguments);
+  }
   if (forConstraint) {
     keyBuilder_writeByte(b, "!".charCodeAt(0));
   }
@@ -4023,6 +4046,7 @@ export const thisAssignmentDeclarationMethod: thisAssignmentDeclarationKind = 3;
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::func::findIndexInfo","kind":"func","status":"implemented","sigHash":"c3e78c4e61d79929ed7834364eea7ab2eab39d364216c57eebd6a0780010efd5","bodyHash":"66b6b613494e0f5d2ecfebedc3594ed8e89dfb7496ced41434374956d4bbabc4"}
+ * @tsgo-override {"category":"runtime-performance","allow":["body","signature"],"reason":"Charge each reached index row through the owning checker before the unchanged first-match test.","goSignature":"func(packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::IndexInfo>>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::IndexInfo>","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoSlice<packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::IndexInfo>>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>)=>packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::IndexInfo>"}
  *
  * Go source:
  * func findIndexInfo(indexInfos []*IndexInfo, keyType *Type) *IndexInfo {
@@ -4034,8 +4058,10 @@ export const thisAssignmentDeclarationMethod: thisAssignmentDeclarationKind = 3;
  * 	return nil
  * }
  */
-export function findIndexInfo(indexInfos: GoSlice<GoPtr<IndexInfo>>, keyType: GoPtr<Type>): GoPtr<IndexInfo> {
-  for (const info of indexInfos) {
+export function findIndexInfo(checker: GoPtr<Checker>, indexInfos: GoSlice<GoPtr<IndexInfo>>, keyType: GoPtr<Type>): GoPtr<IndexInfo> {
+  for (let index = 0; index < indexInfos.length; index += 1) {
+    admitNativeChecker(checker, "work");
+    const info = indexInfos[index];
     if (info!.keyType === keyType) {
       return info;
     }
@@ -4353,19 +4379,37 @@ export function getModifiedReadonlyState(state: bool, modifiers: MappedTypeModif
  */
 export function instantiateList<T extends GoComparable>(c: GoPtr<Checker>, values: GoSlice<T>, m: GoPtr<TypeMapper>, instantiator: (c: GoPtr<Checker>, value: T, m: GoPtr<TypeMapper>) => T): GoSlice<T> {
   for (let i = 0; i < (values !== undefined ? values.length : 0); i++) {
+    admitNativeChecker(c, "work");
     const value = values![i]!;
     const mapped = instantiator(c, value, m);
     if (mapped !== value) {
+      admitNativeChecker(c, "retained", 1 + values!.length);
       const result: T[] = new Array(values!.length) as T[];
-      for (let k = 0; k < i; k++) result[k] = values![k]!;
+      for (let k = 0; k < i; k++) {
+        admitNativeChecker(c, "work");
+        result[k] = values![k]!;
+      }
       result[i] = mapped;
       for (let j = i + 1; j < values!.length; j++) {
+        admitNativeChecker(c, "work");
         result[j] = instantiator(c, values![j]!, m);
       }
       return result;
     }
   }
   return values;
+}
+
+export function instantiateConditionalArguments(checker: GoPtr<Checker>, parameters: GoSlice<GoPtr<Type>>,
+  mapper: GoPtr<TypeMapper>): GoSlice<GoPtr<Type>> {
+  return instantiateList(checker, parameters, mapper, (_checker, parameter, mapping) => TypeMapper_Map(mapping, parameter));
+}
+
+export function createConditionalMapper(checker: GoPtr<Checker>, parameters: GoSlice<GoPtr<Type>>,
+  mapped: GoSlice<GoPtr<Type>>): GoPtr<TypeMapper> {
+  if (parameters.length === 1) admitNativeChecker(checker, "work", 2);
+  admitNativeChecker(checker, "retained", 2);
+  return newTypeMapper(parameters, mapped);
 }
 
 /**
@@ -4856,6 +4900,7 @@ export function getConstituentCountOfTypes(types: GoSlice<GoPtr<Type>>): int {
 
 /**
  * @tsgo-unit {"id":"github.com/microsoft/typescript-go::internal/checker/checker.go::func::forEachType","kind":"func","status":"implemented","sigHash":"da8ee53965d035316d96375c5eb1d7fac838e4b6f805a8d18da6baa99f49b1f1","bodyHash":"8e5fc0e619c6fe27d13eb2f5e4c545fc4a2b6e129a7eecb349c941407dd7d3e0"}
+ * @tsgo-override {"category":"runtime-performance","allow":["body","signature"],"reason":"Admit each reached constituent through the owning checker before handing it to the original visitor.","goSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>,(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>)=>void)=>void","tsSignature":"func(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/checker/state.ts::Checker>,packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>,(packages/tsts/src/go/compat.ts::GoPtr<packages/tsts/src/internal/checker/types.ts::Type>)=>void)=>void"}
  *
  * Go source:
  * func forEachType(t *Type, f func(t *Type)) {
@@ -4868,12 +4913,15 @@ export function getConstituentCountOfTypes(types: GoSlice<GoPtr<Type>>): int {
  * 	}
  * }
  */
-export function forEachType(t: GoPtr<Type>, f: (t: GoPtr<Type>) => void): void {
+export function forEachType(receiver: GoPtr<Checker>, t: GoPtr<Type>, f: (t: GoPtr<Type>) => void): void {
   if (t!.flags & TypeFlagsUnion) {
-    for (const u of Type_Types(t)) {
-      f(u);
+    const constituents = Type_Types(t);
+    for (let position = 0; position < constituents.length; position += 1) {
+      admitNativeChecker(receiver, "work");
+      f(constituents[position]);
     }
   } else {
+    admitNativeChecker(receiver, "work");
     f(t);
   }
 }

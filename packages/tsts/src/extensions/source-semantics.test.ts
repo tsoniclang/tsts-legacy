@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { bool } from "../go/scalars.js";
 import type { GoPtr } from "../go/compat.js";
+import { Type_Symbol } from "../internal/checker/types.js";
 import { Background } from "../go/context.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
 import {
@@ -20,6 +21,7 @@ import {
   SourceFile_FileName,
 } from "../internal/ast/ast.js";
 import { Node_ForEachChild, Node_Name } from "../internal/ast/spine.js";
+import { GetSourceFileOfNode } from "../internal/ast/utilities.js";
 import { AsExportDeclaration, AsImportClause, AsNamespaceImport, AsQualifiedName, AsTypeReferenceNode } from "../internal/ast/generated/casts.js";
 import {
   KindClassDeclaration,
@@ -124,6 +126,10 @@ function createExampleSourceSemanticsExtension() {
         { kind: "call-marker", exportName: "bindRawPointer", marker: "bind-raw-pointer" },
         { kind: "call-marker", exportName: "equalRawPointer", marker: "equal-raw-pointer" },
         { kind: "call-marker", exportName: "hashRawPointer", marker: "hash-raw-pointer" },
+        { kind: "call-marker", exportName: "memoryLayout", marker: "memory-value-layout" },
+        { kind: "call-marker", exportName: "bindMemoryField", marker: "memory-field-binding" },
+        { kind: "call-marker", exportName: "bindMemoryRecord", marker: "memory-record-binding" },
+        { kind: "call-marker", exportName: "sizeOf", marker: "memory-size" },
         { kind: "call-marker", exportName: "jsstr", marker: "js-string" },
       ],
     }],
@@ -196,6 +202,27 @@ test("source-semantics records exact marker identity on unused named imports", (
     extended.extensionHost.facts.get(Node_Symbol(loadImport), sourceMarkerFactKey),
     { kind: "call-marker", marker: "load" },
   );
+});
+
+test("configured primitive and marker imports retain the qualified specifier's actual import kind", () => {
+  const { extended, program, index } = createProgram(`
+    import { type int as inline, long as ordinary, type ptr } from "@example/native/types.js";
+    import { type loadPointer as typeOfLoad, loadPointer as callable } from "@example/native/lang.js";
+    import type { int as whole } from "@example/native/types.js";
+    export type Slots = [inline, ordinary, whole, typeof typeOfLoad, typeof callable];
+  `);
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  const imports: readonly (readonly [string, string])[] = [["inline", "type"], ["ordinary", "value"], ["ptr", "type"],
+    ["typeOfLoad", "type"], ["callable", "value"], ["whole", "type"]];
+  for (const [local, kind] of imports) {
+    const node = getNamedImportSpecifier(index, local);
+    const symbol = Node_Symbol(node);
+    assert.ok(symbol !== undefined);
+    const identity = extended.extensionHost.facts.get(node, canonicalIdentityFactKey);
+    assert.equal(identity?.importKind, kind);
+    assert.deepEqual(extended.extensionHost.facts.get(symbol, canonicalIdentityFactKey), identity);
+  }
 });
 
 test("source-semantics records exact authored marker references without spelling inference", () => {
@@ -496,9 +523,7 @@ test("source-semantics records out ref inref borrow move call-site facts without
   assert.equal(Program_GetSemanticDiagnostics(program, Background(), index).length, 0);
   finalizeSourceSemantics(extended);
   const diagnostics = extended.extensionHost.diagnostics.all();
-  assert.equal(diagnostics.length, 1);
-  assert.equal(diagnostics[0]?.numericCode, 9901101);
-  assert.match(diagnostics[0]?.message ?? "", /out\(\.\.\.\) requires a storage expression/);
+  assert.equal(diagnostics.length, 0, "Legacy records original marker occurrences; the Host owns place validity");
 
   const outCall = getCallExpression(index, "out", 0);
   const refCall = getCallExpression(index, "refArg", 0);
@@ -513,7 +538,13 @@ test("source-semantics records out ref inref borrow move call-site facts without
   assert.equal(extended.extensionHost.facts.get(refCall, argumentPassingFactKey)?.mode, "byref-readwrite");
   assert.equal(extended.extensionHost.facts.get(inrefCall, argumentPassingFactKey)?.mode, "byref-readonly");
   assert.equal(extended.extensionHost.facts.get(getFirstCallArgument(outCall), argumentPassingFactKey)?.mode, "byref-writeonly-must-init");
-  assert.equal(extended.extensionHost.facts.get(getFirstCallArgument(invalidOutCall), argumentPassingFactKey), undefined);
+  const nonStorageExpression = getFirstCallArgument(invalidOutCall);
+  const nonStorageFact = extended.extensionHost.facts.get(nonStorageExpression, argumentPassingFactKey);
+  assert.equal(nonStorageFact?.role === "argument" && nonStorageFact.storageExpression === nonStorageExpression, true,
+    "the original nonstorage occurrence remains available to the Host place owner");
+  const outFact = extended.extensionHost.facts.get(outCall, argumentPassingFactKey);
+  assert.equal(outFact?.role === "argument" && outFact.storageExpression === getFirstCallArgument(outCall), true,
+    "the genuine marker retains its exact original storage occurrence");
   assert.equal(extended.extensionHost.facts.get(localOutCall, argumentPassingFactKey), undefined);
 
   assert.equal(extended.extensionHost.facts.get(borrowCall, flowStateFactKey)?.state, "borrowed-shared");
@@ -715,6 +746,72 @@ test("JavaScript string markers follow exact imports and reject same-spelled loc
   );
 });
 
+test("static memory roles belong to actual applicable selected calls, not matching names", () => {
+  const { extended, index } = createProgram(`
+    import { memoryLayout as descriptor, sizeOf as measure } from "@example/native/lang.js";
+    const layout = descriptor(true, 8, 8, 8);
+    const size = measure(layout);
+    const failed = measure(false);
+    function local(measure: (layout: number) => number): number { return measure(layout); }
+  `);
+  finalizeSourceSemantics(extended);
+  const facts = extended.extensionHost.facts;
+  assert.deepEqual(facts.get(Node_Initializer(getVariableDeclaration(index, "layout")), sourceMarkerFactKey),
+    { kind: "call-marker", marker: "memory-value-layout" });
+  assert.deepEqual(facts.get(Node_Initializer(getVariableDeclaration(index, "size")), sourceMarkerFactKey),
+    { kind: "call-marker", marker: "memory-size" });
+  assert.equal(facts.get(Node_Initializer(getVariableDeclaration(index, "failed")), sourceMarkerFactKey), undefined);
+  assert.equal(facts.get(getCallExpression(index, "measure", 2), sourceMarkerFactKey), undefined);
+});
+
+test("memory bindings require the actual applicable provider declaration", () => {
+  const { extended, index } = createProgram(`
+    import { bindMemoryField as field, bindMemoryRecord as record } from "@example/native/lang.js";
+    import type { ptr } from "@example/native/types.js";
+    let pointer!: ptr<number>;
+    const bound = field(8, pointer);
+    const view = record(true, bound);
+    const empty = record(true);
+    const wrongPointer = field<number>(8, false);
+    const wrongLayout = record(0, bound);
+    function local(field: (size: number, address: ptr<number>) => number, record: (layout: boolean) => number): void {
+      const localField = field(8, pointer);
+      const localRecord = record(true);
+    }
+  `);
+  finalizeSourceSemantics(extended);
+  const facts = extended.extensionHost.facts;
+  const marker = (name: string) => facts.get(Node_Initializer(getVariableDeclaration(index, name)), sourceMarkerFactKey);
+  assert.deepEqual(marker("bound"), { kind: "call-marker", marker: "memory-field-binding" });
+  for (const name of ["view", "empty"])
+    assert.deepEqual(marker(name), { kind: "call-marker", marker: "memory-record-binding" });
+  for (const name of ["wrongPointer", "wrongLayout", "localField", "localRecord"])
+    assert.equal(marker(name), undefined, name);
+});
+
+test("a conversion call marker does not fabricate a type marker for plain or foreign results", () => {
+  const { extended, program, index } = createProgram(`
+    import { jsstr } from "@example/native/lang.js";
+    import { other } from "./local.js";
+    const plain = jsstr("plain");
+    const foreign = other();
+  `, new Map([
+    ["/src/node_modules/@example/native/lang.d.ts", "export declare function jsstr(value: string): string;"],
+    ["/src/local.ts", "interface JsString { readonly length: number; } export declare function other(): JsString;"],
+  ]));
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  const source = extended.extensionHost.getCompilerQueryContext().getSourceFileQueries(index);
+  const conversion = getCallExpression(index, "jsstr", 0);
+  assert.deepEqual(extended.extensionHost.facts.get(conversion, sourceMarkerFactKey), { kind: "call-marker", marker: "js-string" });
+  for (const name of ["plain", "foreign"]) {
+    const declaration = getVariableDeclaration(index, name);
+    const type = source.checker.getTypeAtLocation(declaration)?.type;
+    assert.equal(extended.extensionHost.facts.get(type, sourceMarkerFactKey) === undefined, true, name + ": no invented type fact");
+    assert.equal(extended.extensionHost.facts.get(Type_Symbol(type), sourceMarkerFactKey) === undefined, true, name + ": no invented symbol fact");
+  }
+});
+
 test("source-semantics qualified source facts require exact module receiver identity", () => {
   const { extended, program, index } = createProgram(`
     import type { int } from "@example/native/types.js";
@@ -760,7 +857,7 @@ test("source-semantics qualified source facts require exact module receiver iden
   );
 });
 
-test("source-semantics records exact typed pointer operations and rejects unwriteable storage", () => {
+test("source-semantics records exact pointer observations without Source writable-storage admission", () => {
   const { extended, program, index } = createProgram(`
     import type { int, ptr } from "@example/native/types.js";
     import {
@@ -867,87 +964,168 @@ test("source-semantics records exact typed pointer operations and rejects unwrit
   const rejectedConstantCall = getCallExpression(index, "addressOf", 4);
   const localCall = getCallExpression(index, "localAddressOf", 0);
 
-  assert.equal(direct?.operation, "address-of");
-  assert.equal(direct?.locationIdentity, direct?.storageExpression);
-  assert.equal(direct?.explicitPointeeTypeNode, undefined);
+  assert.equal(direct?.operation, "address-of", JSON.stringify(extended.extensionHost.diagnostics.all().map(
+    diagnostic => ({ code: diagnostic.publicCode, message: diagnostic.message }),
+  )));
+  assert.equal(direct?.pointee.kind === "available" && direct.pointee.explicitTypeNode === undefined, true);
   assert.equal(aliased?.operation, "address-of");
+  assert.equal(aliased?.exportName, "addressOf", "the marker spelling is original, not its imported alias");
   assert.equal(indexed?.operation, "address-of");
   assert.equal(allocated?.operation, "allocate");
-  assert.equal(allocated?.locationIdentity, allocated?.call);
-  assert.equal(allocated?.explicitPointeeTypeNode?.Kind, KindTypeReference);
+  assert.equal(allocated?.pointee.kind === "available" && allocated.pointee.explicitTypeNode?.Kind === KindTypeReference, true);
   assert.equal(loaded?.operation, "load");
   assert.equal(stored?.operation, "store");
   assert.equal(equal?.operation, "equal-pointer");
   assert.equal(nilEqual?.operation, "equal-pointer");
   assert.equal(hash?.operation, "hash-pointer");
   assert.equal(bound?.operation, "bind-pointer");
-  assert.equal(
-    bound?.operation === "bind-pointer" ? bound.locationIdentity : undefined,
-    bound?.operation === "bind-pointer" ? bound.identityExpression : undefined,
-  );
-  assert.equal(
-    bound?.operation === "bind-pointer"
-      ? bound.readExpression
-      : undefined,
-    Node_Arguments(bound?.call)?.[1],
-  );
-  assert.equal(
-    bound?.operation === "bind-pointer"
-      ? bound.writeExpression
-      : undefined,
-    Node_Arguments(bound?.call)?.[2],
-  );
   assert.equal(projected?.operation, "project-pointer");
-  assert.equal(
-    projected?.operation === "project-pointer"
-      ? projected.pointerExpression
-      : undefined,
-    Node_Arguments(projected?.call)?.[0],
-  );
-  assert.equal(
-    projected?.operation === "project-pointer"
-      ? projected.fromSourceExpression
-      : undefined,
-    Node_Arguments(projected?.call)?.[1],
-  );
-  assert.equal(
-    equal?.operation === "equal-pointer" ? equal.leftExpression : undefined,
-    Node_Arguments(equal?.call)?.[0],
-  );
-  assert.equal(
-    equal?.operation === "equal-pointer" ? equal.rightExpression : undefined,
-    Node_Arguments(equal?.call)?.[1],
-  );
-  assert.equal(
-    extended.extensionHost.facts.get(rejectedCall, pointerOperationFactKey),
-    undefined,
-  );
-  assert.equal(
-    extended.extensionHost.facts.get(
-      rejectedExpressionCall,
-      pointerOperationFactKey,
-    ),
-    undefined,
-  );
-  assert.equal(
-    extended.extensionHost.facts.get(
-      rejectedConstantCall,
-      pointerOperationFactKey,
-    ),
-    undefined,
-  );
-  assert.equal(
-    extended.extensionHost.facts.get(localCall, pointerOperationFactKey),
-    undefined,
-  );
-  assert.deepEqual(
-    extended.extensionHost.diagnostics.all().map((diagnostic) => diagnostic.publicCode),
-    [
-      "TSTS_SOURCE_SEMANTICS_0002",
-      "TSTS_SOURCE_SEMANTICS_0002",
-      "TSTS_SOURCE_SEMANTICS_0002",
-    ],
-  );
+  for (const fact of [direct, aliased, indexed, allocated, loaded, stored, equal, nilEqual, hash, bound, projected]) {
+    assert.equal(fact !== undefined && fact.pointee.kind === "available", true, "every original selected pointee remains available");
+    assert.equal(fact?.selection.kind === "observed" && fact.selection.value.kind === "applicable", true);
+    assert.equal(fact?.arguments.every((argument, ordinal) => argument === Node_Arguments(fact.call)?.[ordinal]), true);
+    assert.equal(fact?.typeArguments.every((argument, ordinal) => argument === Node_TypeArguments(fact.call)?.[ordinal]), true);
+  }
+  assert.equal(bound?.arguments[1] === Node_Arguments(bound?.call)?.[1], true);
+  assert.equal(bound?.arguments[2] === Node_Arguments(bound?.call)?.[2], true);
+  assert.equal(projected?.arguments[0] === Node_Arguments(projected?.call)?.[0], true);
+  assert.equal(projected?.arguments[1] === Node_Arguments(projected?.call)?.[1], true);
+  assert.equal(equal?.arguments[0] === Node_Arguments(equal?.call)?.[0], true);
+  assert.equal(equal?.arguments[1] === Node_Arguments(equal?.call)?.[1], true);
+  for (const original of [rejectedCall, rejectedExpressionCall, rejectedConstantCall]) {
+    const fact = extended.extensionHost.facts.get(original, pointerOperationFactKey);
+    assert.equal(fact?.operation, "address-of");
+    assert.equal(fact?.arguments[0] === Node_Arguments(original)?.[0], true, "Source receives the exact original storage operand");
+    assert.equal(fact?.selection.kind === "observed", true);
+  }
+  assert.equal(extended.extensionHost.facts.get(localCall, pointerOperationFactKey) === undefined, true);
+  assert.deepEqual(extended.extensionHost.diagnostics.all().map(diagnostic => diagnostic.publicCode), []);
+});
+
+test("imported pointer storage retains canonical declaration identity and mutability", () => {
+  const { extended, program, index } = createProgram(`
+    import { addressOf } from "@example/native/lang.js";
+    import { fixed, mutable } from "./values.js";
+    import { fixed as reexportedFixed, mutable as reexportedMutable } from "./exports.js";
+    const first = addressOf(mutable);
+    const second = addressOf(reexportedMutable);
+    const invalid = addressOf(fixed);
+    const invalidAlias = addressOf(reexportedFixed);
+  `, new Map([
+    ["/src/values.ts", `import type { int } from "@example/native/types.js";
+      export const fixed: int = 7; export let mutable: int = 11;`],
+    ["/src/exports.ts", `export { fixed, mutable } from "./values.js";`],
+  ]));
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  const facts = [0, 1, 2, 3].map(ordinal => extended.extensionHost.facts.get(
+    getCallExpression(index, "addressOf", ordinal), pointerOperationFactKey,
+  ));
+  const first = facts[0];
+  const second = facts[1];
+  assert.equal(first?.operation, "address-of");
+  assert.equal(second?.operation, "address-of");
+  assert.ok(first?.operation === "address-of" && second?.operation === "address-of");
+  const checker = extended.extensionHost.getCompilerQueryContext().getSourceFileQueries(index).checker;
+  const firstStorage = checker.getResolvedStorageInfo(first.arguments[0]);
+  const secondStorage = checker.getResolvedStorageInfo(second.arguments[0]);
+  assert.equal(firstStorage?.declaration?.Kind, KindVariableDeclaration);
+  assert.equal(firstStorage?.declaration !== undefined && firstStorage.declaration === secondStorage?.declaration, true);
+  assert.equal(firstStorage?.symbol !== undefined && firstStorage.symbol === secondStorage?.symbol, true);
+  assert.equal(GetSourceFileOfNode(firstStorage?.declaration) === Program_GetSourceFile(program, "/src/values.ts"), true);
+  assert.equal(firstStorage?.writable && secondStorage?.writable, true);
+  for (const ordinal of [2, 3]) {
+    const fact = facts[ordinal];
+    assert.equal(fact?.operation, "address-of", "readonly storage remains a recognized marker for the Host place owner");
+    assert.equal(fact?.arguments[0] === Node_Arguments(fact?.call)?.[0], true);
+    assert.equal(checker.getResolvedStorageInfo(fact?.arguments[0])?.writable, false);
+  }
+  assert.deepEqual(extended.extensionHost.diagnostics.all().map(diagnostic => diagnostic.publicCode), []);
+});
+
+test("recognized pointer markers retain an explicitly missing selected pointee", () => {
+  const { extended, program, index } = createProgram(`
+    import { addressOf } from "@example/native/lang.js";
+    let value = 1;
+    const pointer = addressOf(value);
+  `, new Map([["/src/node_modules/@example/native/lang.d.ts", "export declare function addressOf(storage: unknown): unknown;"]]));
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  const call = getCallExpression(index, "addressOf", 0);
+  const fact = extended.extensionHost.facts.get(call, pointerOperationFactKey);
+  assert.equal(fact?.operation, "address-of");
+  assert.equal(fact?.selection.kind === "observed" && fact.selection.value.kind === "applicable", true);
+  assert.equal(fact?.arguments[0] === Node_Arguments(call)?.[0], true);
+  assert.equal(fact?.pointee.kind === "unavailable" && fact.pointee.reason === "missing", true);
+  assert.deepEqual(extended.extensionHost.diagnostics.all().map(diagnostic => diagnostic.publicCode), []);
+});
+
+test("recognized pointer markers retain conditional and untyped observations", () => {
+  for (const [declaration, expected] of [
+    ["export declare function addressOf(value: string): string;", "conditional-candidates"],
+    ["export declare const addressOf: any;", "untyped"],
+  ] as const) {
+    const { extended, program, index } = createProgram(`
+      import { addressOf } from "@example/native/lang.js";
+      const pointer = addressOf(4);
+    `, new Map([["/src/node_modules/@example/native/lang.d.ts", declaration]]));
+    Program_GetSemanticDiagnostics(program, Background(), index);
+    finalizeSourceSemantics(extended);
+    const call = getCallExpression(index, "addressOf", 0);
+    const fact = extended.extensionHost.facts.get(call, pointerOperationFactKey);
+    assert.equal(fact?.operation, "address-of");
+    assert.equal(fact?.selection.kind === "observed" && fact.selection.value.kind === expected, true, expected);
+    assert.equal(fact?.pointee.kind === "unavailable" && fact.pointee.reason === "not-applicable", true);
+    assert.deepEqual(extended.extensionHost.diagnostics.all().map(diagnostic => diagnostic.publicCode), []);
+  }
+});
+
+test("unresolved and cyclic aliases do not publish configured marker or primitive subjects", () => {
+  for (const mode of ["missing", "cyclic"] as const) {
+    const files = new Map([
+      ["/src/node_modules/@example/native/types.d.ts", mode === "missing"
+        ? "export {};" : "export { int } from './types-cycle.js';"],
+      ["/src/node_modules/@example/native/types-cycle.d.ts", "export { int } from './types.js';"],
+      ["/src/node_modules/@example/native/lang.d.ts", mode === "missing"
+        ? "export {};" : "export { addressOf } from './lang-cycle.js';"],
+      ["/src/node_modules/@example/native/lang-cycle.d.ts", "export { addressOf } from './lang.js';"],
+    ]);
+    const { extended, program, index } = createProgram(`
+      import type { int } from "@example/native/types.js";
+      import { addressOf } from "@example/native/lang.js";
+      let value: int;
+      addressOf(value);
+    `, files);
+    const filesWithDiagnostics = [index];
+    for (const path of [
+      "/src/node_modules/@example/native/types.d.ts",
+      "/src/node_modules/@example/native/lang.d.ts",
+      ...(mode === "cyclic" ? ["/src/node_modules/@example/native/types-cycle.d.ts", "/src/node_modules/@example/native/lang-cycle.d.ts"] : []),
+    ]) {
+      const file = Program_GetSourceFile(program, path);
+      assert.ok(file !== undefined, path + ": the original alias declaration file is loaded");
+      filesWithDiagnostics.push(file);
+    }
+    const diagnostics = filesWithDiagnostics.flatMap(file => Program_GetSemanticDiagnostics(program, Background(), file));
+    assert.equal(diagnostics.some(diagnostic => Diagnostic_Code(diagnostic) === (mode === "cyclic" ? 2303 : 2305)), true,
+      mode + ": the actual original alias diagnostic remains at its owning import/export declaration");
+    finalizeSourceSemantics(extended);
+    const checker = extended.extensionHost.getCompilerQueryContext().getSourceFileQueries(index).checker;
+    for (const statement of Node_Statements(index) ?? []) {
+      if (statement?.Kind !== KindImportDeclaration) continue;
+      const bindings = Node_ImportClause(statement);
+      const named = bindings === undefined ? undefined : AsImportClause(bindings)?.NamedBindings;
+      for (const specifier of Node_Elements(named) ?? []) {
+        const symbol = Node_Symbol(specifier);
+        assert.equal(symbol !== undefined, true);
+        assert.equal(checker.getAliasedSymbol(symbol) === undefined, true, mode + ": unresolved target is not a public Symbol");
+      }
+    }
+    const call = getCallExpression(index, "addressOf", 0);
+    assert.equal(extended.extensionHost.facts.get(call, pointerOperationFactKey) === undefined, true);
+    assert.equal(extended.extensionHost.facts.get(Node_Expression(call), sourceMarkerFactKey) === undefined, true);
+    assert.equal(extended.extensionHost.facts.get(Node_Type(getVariableDeclaration(index, "value")), sourcePrimitiveFactKey) === undefined, true);
+  }
 });
 
 test("source-semantics records opaque raw-pointer identity operations by declaration identity", () => {
@@ -1096,6 +1274,49 @@ test("source-semantics records field markers only for exact class and object fie
   );
 });
 
+test("source-semantics field facts use checked computed names and exclude unique-symbol fields", () => {
+  const { extended, program, index } = createProgram(`
+    import type { int } from "@example/native/types.js";
+    import { field, struct } from "@example/native/lang.js";
+    const key = "constant";
+    declare const unique: unique symbol;
+    class Holder { ["class-field"] = field<int>(); }
+    const Shape = struct({ ["literal"]: field<int>(), [key]: field<int>(), [-0]: field<int>(), [unique]: field<int>() });
+  `);
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  for (const [position, name] of ["class-field", "literal", "constant", "0"].entries()) {
+    const call = getCallExpression(index, "field", position);
+    const field = extended.extensionHost.facts.get(call, fieldFactKey);
+    assert.equal(field?.name, name, `field ${position} consumes the canonical checked name`);
+    const owner = extended.extensionHost.facts.get(call?.Parent, fieldFactKey);
+    assert.equal(owner?.name, name, `field ${position} owner preserves the same checked name`);
+    assert.equal(owner?.type === field?.type, true, `field ${position} owner preserves exact field type-node identity`);
+    assert.equal(field !== undefined && owner !== undefined && Object.isFrozen(field) && Object.isFrozen(owner), true,
+      `field ${position} facts are independent immutable boundary snapshots`);
+  }
+  const symbolCall = getCallExpression(index, "field", 4);
+  assert.equal(extended.extensionHost.facts.get(symbolCall, fieldFactKey) === undefined, true, "a unique symbol is never a string/numeric FieldFact");
+  assert.equal(extended.extensionHost.facts.get(symbolCall?.Parent, fieldFactKey) === undefined, true, "the symbol owner gets no invented field fact");
+  const fields = extended.extensionHost.facts.get(getCallExpression(index, "struct", 0), structFactKey)?.fields;
+  assert.deepEqual(fields?.map(field => field.name), ["literal", "constant", "0"]);
+});
+
+test("source-semantics attribute targets preserve authored type queries without text access on type nodes", () => {
+  const { extended, program, index } = createProgram(`
+    import { attribute } from "@example/native/lang.js";
+    function target(): void {}
+    const annotation = attribute<typeof target>();
+  `, new Map([["/src/node_modules/@example/native/lang.d.ts", "export declare function attribute<T>(): unknown;"]]));
+  assertCleanProgram(program, index);
+  finalizeSourceSemantics(extended);
+  const call = getCallExpression(index, "attribute", 0);
+  const fact = extended.extensionHost.facts.get(call, attributeFactKey);
+  assert.equal(fact?.target, (Node_TypeArguments(call) ?? [])[0]);
+  assert.equal(fact?.attributeName, "target");
+  assert.deepEqual(extended.extensionHost.diagnostics.all(), []);
+});
+
 test("source-semantics handles primitive references inside destructured parameters", () => {
   const { extended, program, index } = createProgram(`
     import type { int } from "@example/native/types.js";
@@ -1202,6 +1423,10 @@ function createProgram(indexText: string, extraFiles: ReadonlyMap<string, string
       "export declare function bindRawPointer(identity: object): rawptr;",
       "export declare function equalRawPointer(left: rawptr | undefined, right: rawptr | undefined): boolean;",
       "export declare function hashRawPointer(pointer: rawptr | undefined): number;",
+      "export declare function memoryLayout(abi: boolean, byteSize: number, byteAlignment: number, stride: number): number;",
+      "export declare function bindMemoryField<T>(field: number, pointer: ptr<T>): ptr<T>;",
+      "export declare function bindMemoryRecord<T>(layout: boolean, ...fields: ptr<T>[]): number;",
+      "export declare function sizeOf(layout: number): number;",
       "export declare function jsstr(value: string): import('./types.js').JsString;",
     ].join("\n")],
     ["/src/tsconfig.json", JSON.stringify({

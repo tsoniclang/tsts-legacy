@@ -1,4 +1,5 @@
 import type { GoPtr, GoSlice } from "../go/compat.js";
+import type { int } from "../go/scalars.js";
 import { Background } from "../go/context.js";
 import type { Context } from "../go/context.js";
 import type { SourceFile } from "../internal/ast/ast.js";
@@ -19,9 +20,15 @@ import {
   Program_GetSuggestionDiagnostics,
   Program_GetSyntacticDiagnostics,
   Program_getSourceFilesToEmit,
+  SortAndDeduplicateDiagnostics,
 } from "../internal/compiler/program.js";
 import type { Program, ProgramOptions } from "../internal/compiler/program.js";
-import { GetParsedCommandLineOfConfigFile } from "../internal/tsoptions/tsconfigparsing.js";
+import { GetParsedCommandLineOfConfigFile, GetSupportedExtensions, convertCompilerOptionsFromJsonWorker } from "../internal/tsoptions/tsconfigparsing.js";
+import { NewParsedCommandLine } from "../internal/tsoptions/parsedcommandline.js";
+import { GetNormalizedAbsolutePath } from "../internal/tspath/path.js";
+import { FileExtensionIsOneOf } from "../internal/tspath/extension.js";
+import { NewOrderedMapWithSizeHint, OrderedMap_Set } from "../internal/collections/ordered_map.js";
+import type { OrderedMap } from "../internal/collections/ordered_map.js";
 import type { ParseConfigHost } from "../internal/tsoptions/tsconfigparsing.js";
 import type { ParsedCommandLine } from "../internal/tsoptions/parsedcommandline.js";
 import {
@@ -39,6 +46,10 @@ import type { CheckedSourceProgram } from "../extensions/source-program.js";
 import { getProviderVirtualArtifactForCompiler } from "../extensions/provider-virtual-internal.js";
 import { createCompilerHost, createInMemoryFileSystem } from "./embedding-host.js";
 import type { CompilerHostOptions } from "./embedding-host.js";
+import { prepareSourceImports as loadSourceImports } from "./source-import-preparation.js";
+import type { SourceImportPreparation as LoadedSourceImports } from "./source-import-preparation.js";
+import { createAstReader } from "./ast-reader.js";
+import { flattenDiagnosticMessageText } from "./transpile.js";
 export type CompilerDiagnosticKind =
   | "config"
   | "program"
@@ -56,6 +67,23 @@ export interface CompilerSessionOptions {
   readonly context?: Context;
 }
 
+/**
+ * A session over in-memory files has two input modes, chosen by the caller and never by which files are present.
+ *
+ * Options mode (the default): the compiler options are exactly `compilerOptions` (`{}` when omitted), read by the
+ * compiler's reader of a configuration object; a rejected option is a configuration diagnostic with no file and no
+ * site. The roots are exactly `rootFiles`, each resolved against the current directory; `[]` is a valid empty
+ * program, not "omitted", and no diagnostic is made for it. Only when `rootFiles` is omitted are the roots inferred:
+ * every key of `files` whose extension the compiler supports under those options (GetSupportedExtensions: the
+ * TypeScript extensions, and the JavaScript ones only with allowJs), sorted; no host file system and nothing
+ * installed is consulted. No file is read as configuration: a tsconfig among `files`, and anything it extends, stays
+ * an ordinary file of the file system and has no influence on options or roots.
+ *
+ * Configuration mode, selected only by `configFileName`: that name is resolved as root names are (against the current
+ * directory, normalized) and found with the file system's own case rule; the configuration is read from that file
+ * with what it extends, as the compiler reads a project, its diagnostics included. `compilerOptions` and
+ * `rootFiles` may not be given with it.
+ */
 export interface InMemoryCompilerSessionOptions {
   readonly currentDirectory: string;
   readonly files: ReadonlyMap<string, string> | Record<string, string>;
@@ -64,6 +92,8 @@ export interface InMemoryCompilerSessionOptions {
   readonly compilerOptions?: Record<string, unknown>;
   readonly extensionHostOptions?: ExtensionHostOptions;
   readonly useCaseSensitiveFileNames?: boolean;
+  readonly selectedLibraries?: ReadonlyMap<string, string>;
+  readonly includeBundledLibraries?: boolean;
   readonly context?: Context;
 }
 
@@ -172,13 +202,13 @@ function createCompilerSessionForProgramOwner(
       if (finalizedHost === undefined) {
         throw new Error("Checked source requires an attached source-extension host.");
       }
-      const source = finalizedHost.getCompilerQueryContext(context);
+      const { source, diagnostics } = finalizedHost.publishCheckedSource(prepared.diagnostics, context);
       const checked = Object.freeze({
         ...source,
         program: prepared.program,
         sourceFiles: Object.freeze([...source.getSourceFiles()]),
         sourceFacts: createSourceFactQueries(finalizedHost),
-        diagnostics: prepared.diagnostics,
+        diagnostics,
         extensionDiagnostics: finalizedHost.diagnostics.all(),
       });
       checkedSourceProgram = checked;
@@ -320,38 +350,106 @@ function diagnosticKindRequiresSemanticProgram(kind: CompilerDiagnosticKind): bo
     || kind === "all";
 }
 
-export function createCompilerSessionFromFiles(options: InMemoryCompilerSessionOptions): CompilerSession {
-  const configFileName = options.configFileName ?? `${options.currentDirectory}/tsconfig.json`;
+export type SourceImportPreparationInput = Omit<InMemoryCompilerSessionOptions,
+  "configFileName" | "extensionHostOptions" | "context"> & { readonly rootFiles: readonly string[] };
+
+function createFilesProgramInputs(options: InMemoryCompilerSessionOptions) {
   const files = options.files instanceof Map ? new Map(options.files) : new Map(Object.entries(options.files));
-  if (!files.has(configFileName)) {
-    files.set(configFileName, JSON.stringify({
-      compilerOptions: options.compilerOptions ?? {},
-      files: options.rootFiles ?? inferRootFiles(options.currentDirectory, files),
-    }));
-  }
   const fileSystem = createInMemoryFileSystem({
     files,
+    ...(options.includeBundledLibraries !== undefined ? { includeBundledLibraries: options.includeBundledLibraries } : {}),
     ...(options.useCaseSensitiveFileNames !== undefined ? { useCaseSensitiveFileNames: options.useCaseSensitiveFileNames } : {}),
   });
   const host = createCompilerHost({
     currentDirectory: options.currentDirectory,
     fileSystem,
+    ...(options.includeBundledLibraries !== undefined ? { includeBundledLibraries: options.includeBundledLibraries } : {}),
   } satisfies CompilerHostOptions);
-  const defaultOptions = {} as CompilerOptions;
-  const [config, configErrors] = GetParsedCommandLineOfConfigFile(configFileName, defaultOptions, undefined, host as ParseConfigHost, undefined);
-  if ((configErrors ?? []).length !== 0) {
-    const programOptions = { Config: config, Host: host } satisfies ProgramOptions;
-    return createCompilerSession({
-      programOptions,
-      ...(options.extensionHostOptions !== undefined ? { extensionHostOptions: options.extensionHostOptions } : {}),
-      ...(options.context !== undefined ? { context: options.context } : {}),
+  let config: GoPtr<ParsedCommandLine>;
+  if (options.configFileName !== undefined) {
+    if (options.compilerOptions !== undefined || options.rootFiles !== undefined) {
+      throw new Error("A compiler session over files takes either a configuration file name, or compiler options and root files; both were given.");
+    }
+    const configFileName = GetNormalizedAbsolutePath(options.configFileName, options.currentDirectory);
+    if (!fileSystem.FileExists(configFileName)) {
+      throw new Error(`The configuration file '${options.configFileName}' is not among the session's files.`);
+    }
+    [config] = GetParsedCommandLineOfConfigFile(configFileName, {} as CompilerOptions, undefined, host as ParseConfigHost, undefined);
+  } else {
+    // The options are the supplied values, read by the compiler's reader of a configuration object; the roots are the
+    // supplied ones. There is no text and no file: nothing is written into the file system, no path is named, no
+    // tsconfig among the files is opened, and no diagnostic is made about a files list nobody wrote.
+    const [compilerOptions, optionErrors] = convertCompilerOptionsFromJsonWorker(configurationObject(options.compilerOptions ?? {}), options.currentDirectory, "");
+    const rootFiles: GoSlice<string> = options.rootFiles !== undefined
+      ? options.rootFiles.map(fileName => GetNormalizedAbsolutePath(fileName, options.currentDirectory))
+      : [...inferRootFiles(files, GetSupportedExtensions(compilerOptions, []).flat())];
+    const supplied = NewParsedCommandLine(compilerOptions, rootFiles, {
+      UseCaseSensitiveFileNames: fileSystem.UseCaseSensitiveFileNames(),
+      CurrentDirectory: options.currentDirectory,
     });
+    if (supplied === undefined) {
+      throw new Error("NewParsedCommandLine returned no parsed command line.");
+    }
+    // The reader's errors are the parsed command line's errors (the constructor starts them empty).
+    supplied.Errors = [...optionErrors];
+    config = supplied;
   }
+  return { Config: config, Host: host,
+    ...(options.selectedLibraries !== undefined ? { SelectedLibraries: options.selectedLibraries } : {}) };
+}
+
+interface PreparedDiagnosticNote {
+  readonly code: number;
+  readonly message: string;
+  readonly site: { readonly fileName: string; readonly start: number; readonly length: number } | null;
+}
+
+export interface PreparedImportDiagnostic extends PreparedDiagnosticNote {
+  readonly category: Diagnostic["category"];
+  readonly arguments: readonly string[];
+  readonly related: readonly PreparedDiagnosticNote[];
+}
+
+export interface SourceImportPreparation extends Omit<LoadedSourceImports, "diagnostics"> {
+  readonly diagnostics: readonly PreparedImportDiagnostic[];
+}
+
+export function prepareSourceImports(input: SourceImportPreparationInput): SourceImportPreparation {
+  if ("configFileName" in input) throw new TypeError("Source import preparation accepts options and explicit roots, not a configuration file.");
+  if (!Array.isArray(input.rootFiles)) throw new TypeError("Source import preparation requires explicit roots.");
+  const { Config, Host, SelectedLibraries } = createFilesProgramInputs(input);
+  if (Config === undefined) throw new Error("Source import preparation requires a parsed command line.");
+  const prepared = loadSourceImports({ host: Host, config: Config,
+    ...(SelectedLibraries === undefined ? {} : { libraryFiles: SelectedLibraries }) });
+  const files = Host.FS();
+  const caseSensitive = files.UseCaseSensitiveFileNames();
+  const actualFileName = (path: string): string => caseSensitive ? path : files.Realpath(path);
+  const ast = createAstReader();
+  const note = (diagnostic: Diagnostic): PreparedDiagnosticNote => {
+    const file = diagnostic.file;
+    const message = flattenDiagnosticMessageText(diagnostic);
+    if (file === undefined) return { code: diagnostic.code, message, site: null };
+    const range = ast.sourceRange(file, diagnostic.loc.pos, diagnostic.loc.end);
+    if (range.kind !== "source") throw new Error("An import diagnostic must have a source range.");
+    return { code: diagnostic.code, message,
+      site: { fileName: actualFileName(ast.getFileName(file)), start: range.start, length: range.end - range.start } };
+  };
+  return { roots: caseSensitive ? prepared.roots : prepared.roots.map(root => root.state === "missing" ? root : { ...root, fileName: actualFileName(root.fileName) }),
+    files: caseSensitive ? prepared.files : prepared.files.map(file => ({ ...file, fileName: actualFileName(file.fileName),
+      references: file.references.map(reference => reference.resolution.kind === "unresolved" ? reference : {
+        ...reference, resolution: { kind: "resolved", fileName: actualFileName(reference.resolution.fileName) },
+      }) })), diagnostics: prepared.diagnostics.map(diagnostic => ({
+    ...note(diagnostic), category: diagnostic.category, arguments: diagnostic.messageArgs,
+    related: diagnostic.relatedInformation.map(entry => {
+      if (entry === undefined) throw new Error("An import diagnostic contains an absent related diagnostic.");
+      return note(entry);
+    }),
+  })) };
+}
+
+export function createCompilerSessionFromFiles(options: InMemoryCompilerSessionOptions): CompilerSession {
   return createCompilerSession({
-    programOptions: {
-      Config: config,
-      Host: host,
-    },
+    programOptions: createFilesProgramInputs(options),
     ...(options.extensionHostOptions !== undefined ? { extensionHostOptions: options.extensionHostOptions } : {}),
     ...(options.context !== undefined ? { context: options.context } : {}),
   });
@@ -376,15 +474,32 @@ function getDiagnostics(program: GoPtr<Program>, context: Context, kind: Compile
     case "declaration":
       return diagnosticsOrEmpty(Program_GetDeclarationDiagnostics(program, context, sourceFile));
     case "all":
-      return [
+      return SortAndDeduplicateDiagnostics([
         ...diagnosticsOrEmpty(Program_GetConfigFileParsingDiagnostics(program)),
         ...diagnosticsOrEmpty(Program_GetProgramDiagnostics(program)),
         ...diagnosticsOrEmpty(Program_GetGlobalDiagnostics(program, context)),
         ...diagnosticsOrEmpty(Program_GetSyntacticDiagnostics(program, context, sourceFile)),
         ...diagnosticsOrEmpty(Program_GetBindDiagnostics(program, context, sourceFile)),
         ...diagnosticsOrEmpty(Program_GetSemanticDiagnostics(program, context, sourceFile)),
-      ];
+      ]);
   }
+}
+
+// A plain value as the compiler's configuration reader takes a parsed configuration: an object becomes an ordered map
+// in the order of its own keys, an array keeps its elements, everything else is itself.
+function configurationObject(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(configurationObject);
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value);
+    const map = NewOrderedMapWithSizeHint<string, unknown>(entries.length as int) as GoPtr<OrderedMap<string, unknown>>;
+    for (const [key, entry] of entries) {
+      OrderedMap_Set(map, key, configurationObject(entry));
+    }
+    return map;
+  }
+  return value;
 }
 
 function diagnosticsOrEmpty(
@@ -393,16 +508,6 @@ function diagnosticsOrEmpty(
   return diagnostics ?? [];
 }
 
-function inferRootFiles(currentDirectory: string, files: ReadonlyMap<string, string>): readonly string[] {
-  const rootFiles: string[] = [];
-  const prefix = currentDirectory.endsWith("/") ? currentDirectory : `${currentDirectory}/`;
-  for (const fileName of files.keys()) {
-    if (fileName === `${currentDirectory}/tsconfig.json`) {
-      continue;
-    }
-    if (fileName.startsWith(prefix) && /\.(?:ts|tsx|js|jsx|mts|cts)$/.test(fileName)) {
-      rootFiles.push(fileName.slice(prefix.length));
-    }
-  }
-  return rootFiles.sort();
+function inferRootFiles(files: ReadonlyMap<string, string>, supportedExtensions: GoSlice<string>): readonly string[] {
+  return [...files.keys()].filter(fileName => FileExtensionIsOneOf(fileName, supportedExtensions)).sort();
 }

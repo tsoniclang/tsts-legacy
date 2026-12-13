@@ -1,4 +1,5 @@
 import type { bool } from "../go/scalars.js";
+import type { ResolvedCallSourceValueEvidence } from "../internal/checker/types.js";
 import type { GoPtr } from "../go/compat.js";
 import type { Node, SourceFile } from "../internal/ast/ast.js";
 import type { Symbol } from "../internal/ast/symbol.js";
@@ -11,14 +12,13 @@ import {
   Node_ModuleSpecifier,
   Node_PropertyName,
   Node_Properties,
-  SourceFile_Path,
   Node_Statements,
   Node_Symbol,
   Node_Text,
   Node_TypeArguments,
 } from "../internal/ast/ast.js";
-import { Node_End, Node_ForEachChild, Node_Name, Node_Pos } from "../internal/ast/spine.js";
-import { AsExportDeclaration, AsExportSpecifier, AsImportClause, AsNamespaceImport, AsPropertyAccessExpression, AsQualifiedName, AsTypeReferenceNode } from "../internal/ast/generated/casts.js";
+import { Node_ForEachChild, Node_Name } from "../internal/ast/spine.js";
+import { AsExportDeclaration, AsImportClause, AsImportTypeNode, AsLiteralTypeNode, AsNamespaceImport, AsPropertyAccessExpression, AsQualifiedName, AsTypeQueryNode, AsTypeReferenceNode } from "../internal/ast/generated/casts.js";
 import {
   KindCallExpression,
   KindExportDeclaration,
@@ -26,10 +26,10 @@ import {
   KindIdentifier,
   KindImportDeclaration,
   KindImportSpecifier,
+  KindImportType,
   KindNamedImports,
   KindNamedExports,
   KindNamespaceImport,
-  KindNumericLiteral,
   KindObjectLiteralExpression,
   KindPropertyAccessExpression,
   KindPropertyAssignment,
@@ -38,15 +38,15 @@ import {
   KindStringLiteral,
   KindTypeKeyword,
   KindTypeReference,
+  KindTypeQuery,
   KindTupleType,
   KindVariableDeclaration,
 } from "../internal/ast/generated/kinds.js";
 import {
-  GetSourceFileOfNode,
   GetSymbolId,
   IsDeclarationName,
-  IsLeftHandSideExpression,
   IsRightSideOfQualifiedNameOrPropertyAccess,
+  IsTypeOnlyImportOrExportDeclaration,
 } from "../internal/ast/utilities.js";
 import {
   argumentPassingFactKey,
@@ -88,16 +88,17 @@ import type {
 import type { ResolvedSourceCallInfo, TypeCheckerQueries } from "../services/type-checker.js";
 import type {
   CompilerExtension,
-  ExtensionDiagnosticWriter,
   ExtensionEvidence,
   ExtensionFactKey,
   ExtensionFactReader,
   ExtensionFactResolverContext,
   ExtensionFactSubject,
+  ProviderExportMaterializationContext,
   SourceAnalysisFactAccess,
 } from "./host.js";
 import { defineExtensionFactKey } from "./fact-key.js";
 import { encodeIdentityTuple } from "./identity-tuple.js";
+import type { SourceProgramQueries } from "./source-program.js";
 
 type SourceSemanticsFactReader = Pick<ExtensionFactReader, "get">;
 type SourceSemanticsFactAccess = Pick<SourceAnalysisFactAccess, "get" | "set">;
@@ -154,8 +155,7 @@ export interface SourceTypeMarkerDeclaration {
 
 type SourceMarkerDeclaration = SourceCallMarkerDeclaration | SourceTypeMarkerDeclaration;
 
-interface SelectedSourcePrimitiveDeclaration {
-  readonly moduleSpecifier: string;
+interface SelectedSourcePrimitiveDeclaration extends SourceSemanticsModuleIdentity {
   readonly exportName: string;
 }
 
@@ -171,7 +171,7 @@ const selectedSourcePrimitiveDeclarationFactKey = defineExtensionFactKey<Selecte
   name: "selectedSourcePrimitiveDeclaration",
   snapshot: (value) => Object.freeze({ ...value }),
   equals: (left, right) =>
-    left.moduleSpecifier === right.moduleSpecifier
+    sameSemanticsModule(left, right)
     && left.exportName === right.exportName,
 });
 
@@ -233,6 +233,10 @@ export function createSourceSemanticsExtension(options: SourceSemanticsExtension
       context.registerFactResolver(sourcePrimitiveFactKey, (subject, resolverContext) =>
         resolveSourcePrimitiveFact(subject, resolverContext, modules));
     },
+    providerExportMaterialized(context): void {
+      recordCanonicalProviderSourcePrimitives(context, modules);
+      recordCanonicalProviderTypeMarker(context, modules);
+    },
     analyzeSource(context): void {
       const sourceFiles = context.source.getSourceFiles().filter(
         (sourceFile): sourceFile is SourceFile => sourceFile !== undefined,
@@ -240,7 +244,7 @@ export function createSourceSemanticsExtension(options: SourceSemanticsExtension
       for (const sourceFile of sourceFiles) {
         recordConfiguredSourceSemanticsDeclarations(
           sourceFile,
-          context.source.getSourceFileQueries(sourceFile).checker,
+          context.source,
           context.facts,
           modules,
         );
@@ -258,8 +262,6 @@ export function createSourceSemanticsExtension(options: SourceSemanticsExtension
           sourceFile,
           context.source.getSourceFileQueries(sourceFile).checker,
           context.facts,
-          context.diagnostics,
-          sourceSemanticsExtensionId,
           modules,
         );
       }
@@ -269,13 +271,14 @@ export function createSourceSemanticsExtension(options: SourceSemanticsExtension
 
 function recordConfiguredSourceSemanticsDeclarations(
   sourceFile: SourceFile,
-  checker: TypeCheckerQueries,
+  source: SourceProgramQueries,
   facts: SourceSemanticsFactAccess,
   modules: readonly SourceSemanticsModuleRuntime[],
 ): void {
+  const { checker } = source.getSourceFileQueries(sourceFile);
   for (const statement of Node_Statements(sourceFile) ?? []) {
     if (statement?.Kind === KindImportDeclaration) {
-      const moduleIdentity = getSourceSemanticsModuleIdentity(statement, modules);
+      const moduleIdentity = getSourceSemanticsModuleIdentity(source, checker, facts, Node_ModuleSpecifier(statement), modules);
       if (moduleIdentity !== undefined) {
         recordSourceSemanticsImportClause(
           facts,
@@ -287,7 +290,7 @@ function recordConfiguredSourceSemanticsDeclarations(
       continue;
     }
     if (statement?.Kind === KindExportDeclaration) {
-      const moduleIdentity = getSourceSemanticsModuleIdentity(statement, modules);
+      const moduleIdentity = getSourceSemanticsModuleIdentity(source, checker, facts, Node_ModuleSpecifier(statement), modules);
       if (moduleIdentity !== undefined) {
         recordSourceSemanticsExportClause(
           facts,
@@ -298,6 +301,23 @@ function recordConfiguredSourceSemanticsDeclarations(
       }
     }
   }
+  visitSourceSemanticsNode(sourceFile, node => {
+    if (node?.Kind !== KindImportType) return;
+    const imported = AsImportTypeNode(node);
+    const moduleSpecifier = AsLiteralTypeNode(imported?.Argument)?.Literal;
+    if (imported?.IsTypeOf || imported?.Qualifier === undefined || moduleSpecifier?.Kind !== KindStringLiteral) return;
+    const module = getSourceSemanticsModuleIdentity(source, checker, facts, moduleSpecifier, modules);
+    if (module === undefined) return;
+    const selected = checker.getSymbolAtLocation(imported.Qualifier);
+    if (selected === undefined) return;
+    const exported = checker.getExportsOfModule(checker.getModuleSymbolFromSpecifier(moduleSpecifier))
+      .find(candidate => candidate.symbol === selected);
+    if (exported === undefined) return;
+    const exportName = exported.name;
+    if (!module.primitivesByExportName.has(exportName)) return;
+    facts.set(selected, selectedSourcePrimitiveDeclarationFactKey,
+      createSourcePrimitiveSelection(module, exportName), createPrimitiveEvidence(module, exportName));
+  });
 }
 
 function recordSourceSemanticsDeclarationAliases(
@@ -329,9 +349,7 @@ function recordSourceSemanticsDeclarationAliases(
       selectedSourcePrimitiveDeclarationFactKey,
     );
     if (primitive !== undefined) {
-      const moduleIdentity = modules.find(
-        (candidate) => candidate.moduleSpecifier === primitive.moduleSpecifier,
-      );
+      const moduleIdentity = uniqueSemanticsModule(modules, candidate => sameSemanticsModule(candidate, primitive));
       const declaration = moduleIdentity?.primitivesByExportName.get(
         primitive.exportName,
       );
@@ -343,7 +361,7 @@ function recordSourceSemanticsDeclarationAliases(
       const identity = createExportIdentity(
         moduleIdentity,
         primitive.exportName,
-        "type",
+        specifierImportKind(node),
         getSymbolFactId(localSymbol),
       );
       const evidence = createPrimitiveEvidence(
@@ -379,8 +397,6 @@ function recordSourceSemanticsFacts(
   sourceFile: SourceFile,
   checker: TypeCheckerQueries,
   facts: SourceSemanticsFactAccess,
-  diagnostics: ExtensionDiagnosticWriter,
-  extensionId: string,
   modules: readonly SourceSemanticsModuleRuntime[],
 ): void {
   recordSourceSemanticsMarkerReferences(
@@ -391,8 +407,6 @@ function recordSourceSemanticsFacts(
   );
   recordSourceSemanticsCallMarkers(
     facts,
-    diagnostics,
-    extensionId,
     sourceFile,
     checker,
   );
@@ -437,17 +451,17 @@ function recordSourceSemanticsImportClause(
     const exportName = Node_Text(Node_PropertyName(importSpecifier) ?? localName);
     const primitiveFact = moduleIdentity.primitivesByExportName.get(exportName);
     if (primitiveFact !== undefined) {
-      recordSourcePrimitiveImport(facts, checker, importSpecifier, moduleIdentity, exportName, primitiveFact, typedImport);
+      recordSourcePrimitiveImport(facts, checker, importSpecifier, moduleIdentity, exportName, primitiveFact);
       continue;
     }
     const callMarker = moduleIdentity.callMarkersByExportName.get(exportName);
     if (callMarker !== undefined) {
-      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, typedImport ? "type" : "value", callMarker);
+      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, callMarker);
       continue;
     }
     const typeMarker = moduleIdentity.typeMarkersByExportName.get(exportName);
     if (typeMarker !== undefined) {
-      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, typedImport ? "type" : "value", typeMarker);
+      recordSourceSemanticsMarkerImport(facts, checker, importSpecifier, moduleIdentity, exportName, typeMarker);
     }
   }
 }
@@ -462,7 +476,6 @@ function recordSourceSemanticsExportClause(
   if (exportClause === undefined || exportClause.Kind !== KindNamedExports) {
     return;
   }
-  const declarationIsTypeOnly = AsExportDeclaration(exportDeclaration)!.IsTypeOnly;
   for (const exportSpecifier of Node_Elements(exportClause) ?? []) {
     if (exportSpecifier === undefined) {
       continue;
@@ -474,11 +487,9 @@ function recordSourceSemanticsExportClause(
     const sourceName = Node_Text(Node_PropertyName(exportSpecifier) ?? exportedName);
     const primitiveFact = moduleIdentity.primitivesByExportName.get(sourceName);
     if (primitiveFact !== undefined) {
-      const specifierIsTypeOnly = AsExportSpecifier(exportSpecifier)!.IsTypeOnly;
-      recordSourcePrimitiveImport(facts, checker, exportSpecifier, moduleIdentity, sourceName, primitiveFact, declarationIsTypeOnly || specifierIsTypeOnly);
+      recordSourcePrimitiveImport(facts, checker, exportSpecifier, moduleIdentity, sourceName, primitiveFact);
       continue;
     }
-    const specifierIsTypeOnly = AsExportSpecifier(exportSpecifier)!.IsTypeOnly;
     const callMarker = moduleIdentity.callMarkersByExportName.get(sourceName);
     if (callMarker !== undefined) {
       recordSourceSemanticsMarkerImport(
@@ -487,7 +498,6 @@ function recordSourceSemanticsExportClause(
         exportSpecifier,
         moduleIdentity,
         sourceName,
-        declarationIsTypeOnly || specifierIsTypeOnly ? "type" : "value",
         callMarker,
       );
       continue;
@@ -500,7 +510,6 @@ function recordSourceSemanticsExportClause(
         exportSpecifier,
         moduleIdentity,
         sourceName,
-        declarationIsTypeOnly || specifierIsTypeOnly ? "type" : "value",
         typeMarker,
       );
     }
@@ -561,8 +570,6 @@ function recordSourceSemanticsMarkerReferences(
 
 function recordSourceSemanticsCallMarkers(
   facts: SourceSemanticsFactAccess,
-  diagnostics: ExtensionDiagnosticWriter,
-  extensionId: string,
   sourceFile: GoPtr<SourceFile>,
   checker: TypeCheckerQueries,
 ): void {
@@ -571,21 +578,56 @@ function recordSourceSemanticsCallMarkers(
       return;
     }
     const callInfo = checker.getResolvedCallInfo(node);
-    const marker = resolveSelectedSourceSemanticsCallMarker(facts, callInfo);
-    if (marker === undefined || callInfo === undefined) {
+    const marker = facts.get(Node_Expression(node), selectedSourceMarkerDeclarationFactKey);
+    if (marker?.kind !== "call-marker") {
       return;
     }
-    recordSourceSemanticsCallMarker(facts, diagnostics, extensionId, checker, node, callInfo, marker);
+    recordSourceSemanticsCallMarker(facts, checker, node, callInfo, marker);
   });
+}
+
+function recordCanonicalProviderSourcePrimitives(
+  context: ProviderExportMaterializationContext,
+  modules: readonly SourceSemanticsModuleRuntime[],
+): void {
+  for (const annotation of context.sourcePrimitives) {
+    const declarations = modules.flatMap(module => [...module.primitivesByExportName.values()])
+      .filter(declaration => declaration.primitive === annotation.primitive);
+    const selected = declarations[0];
+    if (selected === undefined) {
+      throw new Error(`Provider source primitive '${annotation.primitive}' has no configured primitive declaration.`);
+    }
+    const fact = stripExportName(selected);
+    if (declarations.some(declaration => !sourcePrimitiveFactKey.equals(fact, stripExportName(declaration)))) {
+      throw new Error(`Provider source primitive '${annotation.primitive}' has conflicting configured primitive declarations.`);
+    }
+    context.facts.set(annotation.node, sourcePrimitiveFactKey, fact, [{ message: "exact provider source-primitive annotation" }]);
+  }
+}
+
+function recordCanonicalProviderTypeMarker(
+  context: ProviderExportMaterializationContext,
+  modules: readonly SourceSemanticsModuleRuntime[],
+): void {
+  const { facts, symbol, declaration } = context;
+  if (declaration.exportName === undefined) return;
+  const module = unversionedProviderSemanticsModule(modules, declaration.moduleSpecifier);
+  const marker = getModuleMarker(module, "type-marker", declaration.exportName);
+  if (marker?.kind !== "type-marker") return;
+  const evidence = createMarkerEvidence(marker.exportName);
+  const fact: SourceMarkerFact = { kind: marker.kind, marker: marker.marker };
+  for (const subject of [symbol, ...(symbol.Declarations ?? [])]) {
+    if (subject === undefined) continue;
+    facts.set(subject, selectedSourceMarkerDeclarationFactKey, marker, evidence);
+    facts.set(subject, sourceMarkerFactKey, fact, evidence);
+  }
 }
 
 function recordSourceSemanticsCallMarker(
   facts: SourceSemanticsFactAccess,
-  diagnostics: ExtensionDiagnosticWriter,
-  extensionId: string,
   checker: TypeCheckerQueries,
   callExpression: Node,
-  callInfo: ResolvedSourceCallInfo,
+  callInfo: ResolvedSourceCallInfo | undefined,
   marker: SourceCallMarkerDeclaration,
 ): void {
   const evidence = createMarkerEvidence(marker.exportName);
@@ -600,7 +642,7 @@ function recordSourceSemanticsCallMarker(
       if (argument === undefined) {
         return;
       }
-      recordArgumentPassingMarker(facts, diagnostics, extensionId, callExpression, argument, marker, evidence);
+      recordArgumentPassingMarker(facts, callExpression, argument, marker, evidence);
       return;
     }
     case "shared-borrow": {
@@ -640,7 +682,7 @@ function recordSourceSemanticsCallMarker(
       if (!hasMarkerArgumentCount(callExpression, 0) || !hasMarkerTypeArgumentCount(callExpression, 1)) {
         return;
       }
-      recordFieldMarker(facts, callExpression, evidence);
+      recordFieldMarker(facts, checker, callExpression, evidence);
       return;
     case "struct":
       if (!hasMarkerArgumentCount(callExpression, 1)) {
@@ -684,19 +726,29 @@ function recordSourceSemanticsCallMarker(
     case "project-pointer":
       recordPointerOperation(
         facts,
-        diagnostics,
-        extensionId,
-        checker,
         callExpression,
         callInfo,
-        marker,
+        marker.marker,
+        marker.exportName,
         evidence,
       );
       return;
     case "bind-raw-pointer":
     case "equal-raw-pointer":
     case "hash-raw-pointer":
-      recordRawPointerOperation(facts, callExpression, callInfo, marker, evidence);
+      if (callInfo !== undefined) recordRawPointerOperation(facts, callExpression, callInfo, marker, evidence);
+      return;
+    case "memory-value-layout":
+    case "memory-array-layout":
+    case "memory-field-layout":
+    case "memory-field-binding":
+    case "memory-record-binding":
+    case "memory-size":
+    case "memory-alignment":
+    case "memory-stride":
+    case "memory-field-offset":
+      if (callInfo?.kind === "applicable")
+        facts.set(callExpression, sourceMarkerFactKey, { kind: "call-marker", marker: marker.marker }, evidence);
       return;
   }
 }
@@ -711,247 +763,39 @@ function hasMarkerTypeArgumentCount(callExpression: Node, count: number): boolea
 
 function recordPointerOperation(
   facts: SourceSemanticsFactAccess,
-  diagnostics: ExtensionDiagnosticWriter,
-  extensionId: string,
-  checker: TypeCheckerQueries,
-  callExpression: Node,
-  callInfo: ResolvedSourceCallInfo,
-  marker: SourceCallMarkerDeclaration,
+  call: Node,
+  callInfo: ResolvedSourceCallInfo | undefined,
+  operation: PointerOperationFact["operation"],
+  exportName: string,
   evidence: readonly ExtensionEvidence[],
 ): void {
-  if (callInfo.sourceSelectedSignatureKind !== "resolved") {
-    return;
-  }
-  const selectedTypeArguments = callInfo.sourceSelectedMethodTypeArguments ?? [];
-  const expectedTypeArgumentCount = marker.marker === "project-pointer" ? 2 : 1;
-  const pointeeIndex = marker.marker === "project-pointer" ? 1 : 0;
-  const pointeeType = selectedTypeArguments.length === expectedTypeArgumentCount
-    ? selectedTypeArguments[pointeeIndex]?.selectedType
+  const expected = operation === "project-pointer" ? 2 : 1;
+  const ordinal = operation === "project-pointer" ? 1 : 0;
+  const originalNodes = (nodes: readonly GoPtr<Node>[]): readonly Node[] => nodes.map(node => {
+    if (node === undefined) throw new Error("A recognized pointer marker must retain every original argument node.");
+    return node;
+  });
+  const typeArgument = callInfo?.kind === "applicable" && callInfo.selection.application.signatureTypeArguments.length === expected
+    ? callInfo.selection.application.signatureTypeArguments[ordinal]
     : undefined;
-  const explicitPointeeTypeNode = selectedTypeArguments.length === expectedTypeArgumentCount
-    ? selectedTypeArguments[pointeeIndex]?.explicitTypeNode
-    : undefined;
-  if (pointeeType === undefined) {
-    diagnostics.append({
-      extensionId,
-      extensionCode: "SOURCE_SEMANTICS_POINTER_TYPE_EVIDENCE_MISSING",
-      numericCode: 9901103,
-      publicCode: "TSTS_SOURCE_SEMANTICS_0003",
-      category: "error",
-      message: `${marker.exportName}(...) requires ${expectedTypeArgumentCount} exact selected pointer type argument${expectedTypeArgumentCount === 1 ? "" : "s"}.`,
-      nodeOrSpan: callExpression,
-      evidence,
-      identity: sourceSemanticsDiagnosticIdentity(
-        "pointer-type",
-        marker.exportName,
-        callExpression,
-      ),
-    });
-    return;
-  }
-  switch (marker.marker) {
-    case "address-of": {
-      const storageArgument = exactSourceCallArgument(callInfo, 0, 1);
-      if (storageArgument === undefined) {
-        return;
-      }
-      const storage = checker.getResolvedStorageInfo(storageArgument.expression);
-      if (storage === undefined || !storage.writable) {
-        diagnostics.append({
-          extensionId,
-          extensionCode: "SOURCE_SEMANTICS_WRITABLE_STORAGE_REQUIRED",
-          numericCode: 9901102,
-          publicCode: "TSTS_SOURCE_SEMANTICS_0002",
-          category: "error",
-          message: `${marker.exportName}(...) requires writable storage.`,
-          nodeOrSpan: storageArgument.expression,
-          evidence,
-          identity: sourceSemanticsDiagnosticIdentity(
-            "writable-storage",
-            marker.exportName,
-            callExpression,
-          ),
-        });
-        return;
-      }
-      const fact = {
-        operation: "address-of",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        storageExpression: storage.storageExpression,
-        storageType: storage.type,
-        ...(storage.symbol === undefined ? {} : { storageSymbol: storage.symbol }),
-        ...(storage.declaration === undefined
-          ? {}
-          : { storageDeclaration: storage.declaration }),
-        locationIdentity: storage.storageExpression,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "allocate": {
-      const initial = exactSourceCallArgument(callInfo, 0, 1);
-      if (initial === undefined) {
-        return;
-      }
-      const fact = {
-        operation: "allocate",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        initialExpression: initial.expression,
-        initialType: initial.type,
-        locationIdentity: callExpression,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "load": {
-      const pointer = exactSourceCallArgument(callInfo, 0, 1);
-      if (pointer === undefined) {
-        return;
-      }
-      const fact = {
-        operation: "load",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        pointerExpression: pointer.expression,
-        pointerType: pointer.type,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "store": {
-      const pointer = exactSourceCallArgument(callInfo, 0, 2);
-      const value = exactSourceCallArgument(callInfo, 1, 2);
-      if (pointer === undefined || value === undefined) {
-        return;
-      }
-      const fact = {
-        operation: "store",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        pointerExpression: pointer.expression,
-        pointerType: pointer.type,
-        valueExpression: value.expression,
-        valueType: value.type,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "equal-pointer": {
-      const left = exactSourceCallArgument(callInfo, 0, 2);
-      const right = exactSourceCallArgument(callInfo, 1, 2);
-      if (left === undefined || right === undefined) {
-        return;
-      }
-      const fact = {
-        operation: "equal-pointer",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        leftExpression: left.expression,
-        leftType: left.type,
-        rightExpression: right.expression,
-        rightType: right.type,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "hash-pointer": {
-      const pointer = exactSourceCallArgument(callInfo, 0, 1);
-      if (pointer === undefined) {
-        return;
-      }
-      const fact = {
-        operation: "hash-pointer",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        pointerExpression: pointer.expression,
-        pointerType: pointer.type,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "bind-pointer": {
-      const identity = exactSourceCallArgument(callInfo, 0, 3);
-      const read = exactSourceCallArgument(callInfo, 1, 3);
-      const write = exactSourceCallArgument(callInfo, 2, 3);
-      if (identity === undefined || read === undefined || write === undefined) {
-        return;
-      }
-      const fact = {
-        operation: "bind-pointer",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        identityExpression: identity.expression,
-        identityType: identity.type,
-        readExpression: read.expression,
-        readType: read.type,
-        writeExpression: write.expression,
-        writeType: write.type,
-        locationIdentity: identity.expression,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    case "project-pointer": {
-      const pointer = exactSourceCallArgument(callInfo, 0, 3);
-      const fromSource = exactSourceCallArgument(callInfo, 1, 3);
-      const toSource = exactSourceCallArgument(callInfo, 2, 3);
-      const sourceTypeArgument = selectedTypeArguments[0];
-      if (
-        pointer === undefined ||
-        fromSource === undefined ||
-        toSource === undefined ||
-        sourceTypeArgument?.selectedType === undefined
-      ) {
-        return;
-      }
-      const fact = {
-        operation: "project-pointer",
-        call: callExpression,
-        pointeeType,
-        ...(explicitPointeeTypeNode === undefined ? {} : { explicitPointeeTypeNode }),
-        resultType: callInfo.sourceResultType,
-        sourcePointeeType: sourceTypeArgument.selectedType,
-        ...(sourceTypeArgument.explicitTypeNode === undefined
-          ? {}
-          : { explicitSourcePointeeTypeNode: sourceTypeArgument.explicitTypeNode }),
-        pointerExpression: pointer.expression,
-        pointerType: pointer.type,
-        fromSourceExpression: fromSource.expression,
-        fromSourceType: fromSource.type,
-        toSourceExpression: toSource.expression,
-        toSourceType: toSource.type,
-      } satisfies PointerOperationFact;
-      facts.set(callExpression, pointerOperationFactKey, fact, evidence);
-      return;
-    }
-    default:
-      return;
-  }
+  const pointee: PointerOperationFact["pointee"] = typeArgument?.checkedArgument !== undefined
+    ? { kind: "available", type: typeArgument.checkedArgument, explicitTypeNode: typeArgument.explicitTypeNode }
+    : { kind: "unavailable", reason: callInfo === undefined ? "unvisited" : callInfo.kind === "applicable" ? "missing" : "not-applicable" };
+  const fact: PointerOperationFact = {
+    operation, exportName, call, arguments: originalNodes(Node_Arguments(call) ?? []),
+    typeArguments: originalNodes(Node_TypeArguments(call) ?? []),
+    selection: callInfo === undefined ? { kind: "unavailable", reason: "unvisited" } : { kind: "observed", value: callInfo },
+    pointee,
+  };
+  facts.set(call, pointerOperationFactKey, fact, evidence);
 }
-
 function exactSourceCallArgument(
   callInfo: ResolvedSourceCallInfo,
   index: number,
   expectedCount: number,
-): ResolvedSourceCallInfo["sourceArguments"][number] | undefined {
-  return callInfo.sourceArguments.length === expectedCount
-    ? callInfo.sourceArguments[index]
+): ResolvedCallSourceValueEvidence | undefined {
+  return callInfo.kind === "applicable" && callInfo.selection.argumentValues.length === expectedCount
+    ? callInfo.selection.argumentValues[index]
     : undefined;
 }
 
@@ -962,7 +806,7 @@ function recordRawPointerOperation(
   marker: SourceCallMarkerDeclaration,
   evidence: readonly ExtensionEvidence[],
 ): void {
-  if (callInfo.sourceSelectedSignatureKind !== "resolved") {
+  if (callInfo.kind !== "applicable") {
     return;
   }
   switch (marker.marker) {
@@ -974,7 +818,7 @@ function recordRawPointerOperation(
       facts.set(callExpression, rawPointerOperationFactKey, {
         operation: marker.marker,
         call: callExpression,
-        resultType: callInfo.sourceResultType,
+        resultType: callInfo.resultType,
         identityExpression: identity.expression,
         identityType: identity.type,
       } satisfies RawPointerOperationFact, evidence);
@@ -989,7 +833,7 @@ function recordRawPointerOperation(
       facts.set(callExpression, rawPointerOperationFactKey, {
         operation: marker.marker,
         call: callExpression,
-        resultType: callInfo.sourceResultType,
+        resultType: callInfo.resultType,
         leftExpression: left.expression,
         leftType: left.type,
         rightExpression: right.expression,
@@ -1005,7 +849,7 @@ function recordRawPointerOperation(
       facts.set(callExpression, rawPointerOperationFactKey, {
         operation: marker.marker,
         call: callExpression,
-        resultType: callInfo.sourceResultType,
+        resultType: callInfo.resultType,
         pointerExpression: pointer.expression,
         pointerType: pointer.type,
       } satisfies RawPointerOperationFact, evidence);
@@ -1018,53 +862,18 @@ function recordRawPointerOperation(
 
 function recordArgumentPassingMarker(
   facts: SourceSemanticsFactAccess,
-  diagnostics: ExtensionDiagnosticWriter,
-  extensionId: string,
   callExpression: Node,
   target: Node,
   marker: SourceCallMarkerDeclaration,
   evidence: readonly ExtensionEvidence[],
 ): void {
   const fact = {
+    role: "argument",
     mode: getArgumentPassingMode(marker.marker as ArgumentPassingMarkerKind),
     storageExpression: target,
   } satisfies ArgumentPassingFact;
   facts.set(callExpression, argumentPassingFactKey, fact, evidence);
-  if (IsLeftHandSideExpression(target)) {
-    facts.set(target, argumentPassingFactKey, fact, evidence);
-    return;
-  }
-  diagnostics.append({
-    extensionId,
-    extensionCode: "SOURCE_SEMANTICS_NON_STORAGE_ARGUMENT",
-    numericCode: 9901101,
-    publicCode: "TSTS_SOURCE_SEMANTICS_0001",
-    category: "error",
-    message: `${marker.exportName}(...) requires a storage expression.`,
-    nodeOrSpan: target,
-    evidence,
-    identity: sourceSemanticsDiagnosticIdentity(
-      "non-storage",
-      marker.exportName,
-      target,
-    ),
-  });
-}
-
-function sourceSemanticsDiagnosticIdentity(
-  diagnostic: string,
-  exportName: string,
-  node: Node,
-): string {
-  const sourceFile = GetSourceFileOfNode(node);
-  return encodeIdentityTuple([
-    "source-semantics",
-    diagnostic,
-    exportName,
-    sourceFile === undefined ? undefined : SourceFile_Path(sourceFile),
-    Node_Pos(node),
-    Node_End(node),
-  ]);
+  facts.set(target, argumentPassingFactKey, fact, evidence);
 }
 
 function getArgumentPassingMode(kind: ArgumentPassingMarkerKind): ArgumentPassingFact["mode"] {
@@ -1080,6 +889,7 @@ function getArgumentPassingMode(kind: ArgumentPassingMarkerKind): ArgumentPassin
 
 function recordFieldMarker(
   facts: SourceSemanticsFactAccess,
+  checker: TypeCheckerQueries,
   callExpression: Node,
   evidence: readonly ExtensionEvidence[],
 ): void {
@@ -1097,12 +907,12 @@ function recordFieldMarker(
     return;
   }
   const nameNode = Node_Name(fieldOwner) ?? Node_PropertyName(fieldOwner);
-  const name = getStaticSourceSemanticsNameText(nameNode);
-  if (name === undefined) {
+  const selected = checker.getEffectivePropertyName(nameNode);
+  if (selected === undefined || selected.kind === "unique-symbol") {
     return;
   }
   const fact = {
-    name,
+    name: selected.name,
     type: fieldType,
   } satisfies FieldFact;
   facts.set(callExpression, fieldFactKey, fact, evidence);
@@ -1217,11 +1027,12 @@ function resolveSourcePrimitiveFact(
     return undefined;
   }
   const node = subject as GoPtr<Node>;
-  if (node?.Kind !== KindTypeReference) {
+  if (node?.Kind !== KindTypeReference && node?.Kind !== KindImportType) {
     return undefined;
   }
-  const typeName = AsTypeReferenceNode(node)?.TypeName;
-  const primitive = resolveRecordedPrimitiveTypeReference(
+  const typeName = node.Kind === KindTypeReference
+    ? AsTypeReferenceNode(node)?.TypeName : AsImportTypeNode(node)?.Qualifier;
+  const primitive = resolveRecordedPrimitiveAnnotation(
     context.facts,
     node,
     typeName,
@@ -1243,23 +1054,25 @@ function recordSourceSemanticsTypeReferences(
   modules: readonly SourceSemanticsModuleRuntime[],
 ): void {
   visitSourceSemanticsNode(sourceFile, (node) => {
-    if (node?.Kind !== KindTypeReference) {
+    if (node?.Kind !== KindTypeReference && node?.Kind !== KindImportType) {
       return;
     }
-    const typeName = AsTypeReferenceNode(node)!.TypeName;
+    if (node.Kind === KindImportType && AsImportTypeNode(node)?.IsTypeOf) return;
+    const typeName = node.Kind === KindTypeReference
+      ? AsTypeReferenceNode(node)!.TypeName : AsImportTypeNode(node)?.Qualifier;
     if (typeName === undefined) {
       return;
     }
-    const marker = resolveSourceSemanticsTypeMarkerReference(facts, typeName);
+    const marker = node.Kind === KindTypeReference
+      ? resolveSourceSemanticsTypeMarkerReference(facts, typeName) : undefined;
     if (marker !== undefined) {
       recordSourceSemanticsTypeMarker(facts, node, typeName, marker);
     }
-    const primitive = resolvePrimitiveFromCheckedReference(
-      facts,
-      checker,
-      typeName,
-      modules,
-    );
+    const selectedSymbol = node.Kind === KindImportType ? checker.getSymbolAtLocation(typeName) : undefined;
+    const primitive = node.Kind === KindImportType
+      ? selectedSymbol === undefined || !checker.getSymbolDeclarations(selectedSymbol).some(declaration => declaration !== undefined)
+        ? undefined : resolvePrimitiveFromSelectedSymbol(facts, selectedSymbol, modules)
+      : resolvePrimitiveFromCheckedReference(facts, checker, typeName, modules);
     if (primitive === undefined) {
       return;
     }
@@ -1367,29 +1180,6 @@ function getFunctionPointerParameters(parameterList: GoPtr<Node>): readonly Node
   return [parameterList];
 }
 
-function resolveSelectedSourceSemanticsCallMarker(
-  facts: SourceSemanticsFactAccess,
-  callInfo: GoPtr<ResolvedSourceCallInfo>,
-): SourceCallMarkerDeclaration | undefined {
-  if (callInfo === undefined) {
-    return undefined;
-  }
-  const callee = callInfo.sourceCallee;
-  for (const subject of [
-    callee.expression,
-    callee.selectedDeclaration,
-    callee.declaration,
-    callee.selectedSymbol,
-    callee.symbol,
-  ]) {
-    const marker = facts.get(subject, selectedSourceMarkerDeclarationFactKey);
-    if (marker?.kind === "call-marker") {
-      return marker;
-    }
-  }
-  return undefined;
-}
-
 function resolveMarkerFromCheckedReference(
   facts: SourceSemanticsFactAccess,
   checker: TypeCheckerQueries,
@@ -1440,9 +1230,7 @@ function resolveMarkerFromCheckedReference(
     if (selectedSymbol === undefined) {
       return undefined;
     }
-    const module = modules.find(
-      (candidate) => candidate.moduleSpecifier === receiverIdentity.id,
-    );
+    const module = semanticsModuleForIdentity(modules, receiverIdentity);
     return getModuleMarker(
       module,
       capability,
@@ -1502,17 +1290,12 @@ function resolveMarkerFromSelectedSubject(
   }
   const providerDeclaration = facts.get(subject, providerVirtualDeclarationFactKey);
   if (providerDeclaration?.exportName !== undefined) {
-    const module = modules.find(
-      (candidate) =>
-        candidate.moduleSpecifier === providerDeclaration.moduleSpecifier,
-    );
+    const module = unversionedProviderSemanticsModule(modules, providerDeclaration.moduleSpecifier);
     return getModuleMarker(module, capability, providerDeclaration.exportName);
   }
   const identity = facts.get(subject, canonicalIdentityFactKey);
   if (identity?.kind === "export" && identity.exportName !== undefined) {
-    const module = modules.find(
-      (candidate) => identity.id === `${candidate.moduleSpecifier}::${identity.exportName}`,
-    );
+    const module = semanticsModuleForIdentity(modules, identity);
     return getModuleMarker(module, capability, identity.exportName);
   }
   return undefined;
@@ -1557,9 +1340,7 @@ function resolveMarkerFromSelectedSymbol(
   if (parentIdentity?.kind !== "module" || symbol === undefined) {
     return undefined;
   }
-  const module = modules.find(
-    (candidate) => candidate.moduleSpecifier === parentIdentity.id,
-  );
+  const module = semanticsModuleForIdentity(modules, parentIdentity);
   return getModuleMarker(module, capability, symbol.Name);
 }
 
@@ -1602,9 +1383,7 @@ function resolvePrimitiveFromCheckedReference(
     if (selectedSymbol === undefined) {
       return undefined;
     }
-    const moduleIdentity = modules.find(
-      (candidate) => candidate.moduleSpecifier === receiverIdentity.id,
-    );
+    const moduleIdentity = semanticsModuleForIdentity(modules, receiverIdentity);
     return resolveConfiguredPrimitive(
       moduleIdentity,
       checker.getSymbolName(selectedSymbol),
@@ -1642,10 +1421,7 @@ function resolvePrimitiveFromSelectedSymbol(
   }
   const providerDeclaration = facts.get(symbol, providerVirtualDeclarationFactKey);
   if (providerDeclaration?.exportName !== undefined) {
-    const moduleIdentity = modules.find(
-      (candidate) =>
-        candidate.moduleSpecifier === providerDeclaration.moduleSpecifier,
-    );
+    const moduleIdentity = unversionedProviderSemanticsModule(modules, providerDeclaration.moduleSpecifier);
     return resolveConfiguredPrimitive(
       moduleIdentity,
       providerDeclaration.exportName,
@@ -1656,10 +1432,7 @@ function resolvePrimitiveFromSelectedSymbol(
   if (identity?.kind !== "export" || identity.exportName === undefined) {
     return undefined;
   }
-  const moduleIdentity = modules.find(
-    (candidate) =>
-      identity.id === `${candidate.moduleSpecifier}::${identity.exportName}`,
-  );
+  const moduleIdentity = semanticsModuleForIdentity(modules, identity);
   return resolveConfiguredPrimitive(
     moduleIdentity,
     identity.exportName,
@@ -1667,7 +1440,7 @@ function resolvePrimitiveFromSelectedSymbol(
   );
 }
 
-function resolveRecordedPrimitiveTypeReference(
+function resolveRecordedPrimitiveAnnotation(
   facts: SourceSemanticsFactReader,
   typeReference: Node,
   typeName: GoPtr<Node>,
@@ -1707,9 +1480,7 @@ function resolvePrimitiveSelection(
   symbol?: Symbol,
   identity?: ExtensionCanonicalIdentity,
 ): ResolvedSourcePrimitive {
-  const moduleIdentity = modules.find(
-    (candidate) => candidate.moduleSpecifier === selection.moduleSpecifier,
-  );
+  const moduleIdentity = uniqueSemanticsModule(modules, candidate => sameSemanticsModule(candidate, selection));
   const primitive = moduleIdentity?.primitivesByExportName.get(selection.exportName);
   if (moduleIdentity === undefined || primitive === undefined) {
     throw new Error(
@@ -1759,19 +1530,11 @@ function createSourcePrimitiveSelection(
 ): SelectedSourcePrimitiveDeclaration {
   return {
     moduleSpecifier: moduleIdentity.moduleSpecifier,
+    ...(moduleIdentity.packageName === undefined ? {} : { packageName: moduleIdentity.packageName }),
+    ...(moduleIdentity.packageVersion === undefined ? {} : { packageVersion: moduleIdentity.packageVersion }),
+    subpath: moduleIdentity.subpath ?? moduleIdentity.moduleSpecifier,
     exportName,
   };
-}
-
-function getStaticSourceSemanticsNameText(node: GoPtr<Node>): string | undefined {
-  switch (node?.Kind) {
-    case KindIdentifier:
-    case KindStringLiteral:
-    case KindNumericLiteral:
-      return Node_Text(node);
-    default:
-      return undefined;
-  }
 }
 
 function visitSourceSemanticsNode(node: GoPtr<Node>, visit: (node: GoPtr<Node>) => void): void {
@@ -1814,11 +1577,64 @@ function recordNamespaceImportIdentity(
   facts.set(namespaceSymbol, canonicalIdentityFactKey, createModuleIdentity(moduleIdentity, typedImport ? "type" : "namespace", getSymbolFactId(namespaceSymbol)), createModuleEvidence(moduleIdentity));
 }
 
-function getSourceSemanticsModuleIdentity(node: GoPtr<Node>, modules: readonly SourceSemanticsModuleRuntime[]): SourceSemanticsModuleRuntime | undefined {
-  const moduleSpecifier = Node_ModuleSpecifier(node);
-  return moduleSpecifier === undefined
-    ? undefined
-    : modules.find((candidate) => candidate.moduleSpecifier === Node_Text(moduleSpecifier));
+function getSourceSemanticsModuleIdentity(
+  source: SourceProgramQueries,
+  checker: TypeCheckerQueries,
+  facts: SourceSemanticsFactAccess,
+  moduleSpecifier: GoPtr<Node>,
+  modules: readonly SourceSemanticsModuleRuntime[],
+): SourceSemanticsModuleRuntime | undefined {
+  if (moduleSpecifier === undefined || modules.length === 0) return undefined;
+  const provider = facts.get(checker.getSymbolAtLocation(moduleSpecifier), providerVirtualDeclarationFactKey);
+  if (provider !== undefined) return provider.exportId === undefined && provider.exportName === undefined
+    ? unversionedProviderSemanticsModule(modules, provider.moduleSpecifier) : undefined;
+  const name = Node_Text(moduleSpecifier);
+  let checkedPackage: ReturnType<SourceProgramQueries["getCheckedModulePackage"]> | null = null;
+  return uniqueSemanticsModule(modules, candidate => {
+    if (candidate.moduleSpecifier !== name) return false;
+    if (candidate.packageName !== undefined || candidate.packageVersion !== undefined) {
+      if (checkedPackage === null) checkedPackage = source.getCheckedModulePackage(moduleSpecifier);
+      if (checkedPackage === undefined
+        || candidate.packageVersion !== undefined && candidate.packageVersion !== checkedPackage.Version
+        || candidate.packageName !== undefined && candidate.packageName !== checkedPackage.Name) return false;
+    }
+    return true;
+  });
+}
+
+function uniqueSemanticsModule(modules: readonly SourceSemanticsModuleRuntime[], matches: (module: SourceSemanticsModuleRuntime) => boolean):
+  SourceSemanticsModuleRuntime | undefined {
+  let selected: SourceSemanticsModuleRuntime | undefined;
+  for (const candidate of modules) {
+    if (!matches(candidate)) continue;
+    if (selected !== undefined) return undefined;
+    selected = candidate;
+  }
+  return selected;
+}
+
+function sameSemanticsModule(left: SourceSemanticsModuleIdentity, right: SourceSemanticsModuleIdentity): boolean {
+  return left.moduleSpecifier === right.moduleSpecifier && left.packageName === right.packageName
+    && left.packageVersion === right.packageVersion
+    && (left.subpath ?? left.moduleSpecifier) === (right.subpath ?? right.moduleSpecifier);
+}
+
+function semanticsModuleForIdentity(modules: readonly SourceSemanticsModuleRuntime[], identity: ExtensionCanonicalIdentity):
+  SourceSemanticsModuleRuntime | undefined {
+  if (identity.kind !== "module" && identity.kind !== "export") return undefined;
+  return uniqueSemanticsModule(modules, candidate => identity.id === (identity.kind === "module" ? candidate.moduleSpecifier
+    : `${candidate.moduleSpecifier}::${identity.exportName}`)
+    && candidate.packageName === identity.packageName && candidate.packageVersion === identity.packageVersion
+    && (candidate.subpath ?? candidate.moduleSpecifier) === identity.subpath);
+}
+
+function unversionedProviderSemanticsModule(modules: readonly SourceSemanticsModuleRuntime[], specifier: string):
+  SourceSemanticsModuleRuntime | undefined {
+  return uniqueSemanticsModule(modules, candidate => candidate.moduleSpecifier === specifier && candidate.packageVersion === undefined);
+}
+
+function specifierImportKind(specifier: Node): "type" | "value" {
+  return IsTypeOnlyImportOrExportDeclaration(specifier) ? "type" : "value";
 }
 
 function recordSourcePrimitiveImport(
@@ -1828,13 +1644,14 @@ function recordSourcePrimitiveImport(
   moduleIdentity: SourceSemanticsModuleIdentity,
   exportName: string,
   primitiveFact: SourcePrimitiveDeclaration,
-  typedImport: boolean,
 ): void {
   const localSymbol = Node_Symbol(importSpecifier);
   if (localSymbol === undefined) {
     return;
   }
-  const identity = createExportIdentity(moduleIdentity, exportName, typedImport ? "type" : "value", getSymbolFactId(localSymbol));
+  const identity = createExportIdentity(moduleIdentity, exportName, specifierImportKind(importSpecifier), getSymbolFactId(localSymbol));
+  const selectedSymbol = checker.getAliasedSymbol(localSymbol);
+  if (selectedSymbol === undefined) return;
   const selection = createSourcePrimitiveSelection(moduleIdentity, exportName);
   const evidence = createPrimitiveEvidence(moduleIdentity, exportName);
   facts.set(importSpecifier, selectedSourcePrimitiveDeclarationFactKey, selection, evidence);
@@ -1843,8 +1660,7 @@ function recordSourcePrimitiveImport(
   facts.set(localSymbol, selectedSourcePrimitiveDeclarationFactKey, selection, evidence);
   facts.set(localSymbol, canonicalIdentityFactKey, identity, evidence);
   facts.set(localSymbol, sourcePrimitiveFactKey, stripExportName(primitiveFact), evidence);
-  const selectedSymbol = checker.getAliasedSymbol(localSymbol);
-  if (selectedSymbol !== undefined && selectedSymbol !== localSymbol) {
+  if (selectedSymbol !== localSymbol) {
     facts.set(selectedSymbol, selectedSourcePrimitiveDeclarationFactKey, selection, evidence);
   }
 }
@@ -1871,20 +1687,19 @@ function recordSourceSemanticsMarkerImport(
   importSpecifier: Node,
   moduleIdentity: SourceSemanticsModuleIdentity,
   exportName: string,
-  importKind: ExtensionImportKind,
   marker: SourceCallMarkerDeclaration | SourceTypeMarkerDeclaration,
 ): void {
+  const localSymbol = Node_Symbol(importSpecifier);
+  if (localSymbol === undefined) return;
+  const selectedSymbol = checker.getAliasedSymbol(localSymbol);
+  if (selectedSymbol === undefined) return;
   recordSourceSemanticsSymbolImport(
     facts,
     importSpecifier,
     moduleIdentity,
     exportName,
-    importKind,
+    specifierImportKind(importSpecifier),
   );
-  const localSymbol = Node_Symbol(importSpecifier);
-  if (localSymbol === undefined) {
-    return;
-  }
   const fact: SourceMarkerFact = marker.kind === "call-marker"
     ? { kind: marker.kind, marker: marker.marker }
     : { kind: marker.kind, marker: marker.marker };
@@ -1893,8 +1708,7 @@ function recordSourceSemanticsMarkerImport(
   facts.set(importSpecifier, sourceMarkerFactKey, fact, evidence);
   facts.set(localSymbol, selectedSourceMarkerDeclarationFactKey, marker, evidence);
   facts.set(localSymbol, sourceMarkerFactKey, fact, evidence);
-  const selectedSymbol = checker.getAliasedSymbol(localSymbol);
-  if (selectedSymbol !== undefined && selectedSymbol !== localSymbol) {
+  if (selectedSymbol !== localSymbol) {
     facts.set(selectedSymbol, selectedSourceMarkerDeclarationFactKey, marker, evidence);
     facts.set(selectedSymbol, sourceMarkerFactKey, fact, evidence);
   }
@@ -1952,6 +1766,9 @@ function createMarkerEvidence(exportName: string): readonly ExtensionEvidence[] 
 }
 
 function getTypeReferenceNameText(node: GoPtr<Node>): string {
+  if (node?.Kind === KindTypeQuery) {
+    return getTypeReferenceNameText(AsTypeQueryNode(node)?.ExprName);
+  }
   if (node?.Kind === KindTypeReference) {
     return getTypeReferenceNameText(AsTypeReferenceNode(node)?.TypeName);
   }
@@ -1961,7 +1778,7 @@ function getTypeReferenceNameText(node: GoPtr<Node>): string {
     const right = getTypeReferenceNameText(qualifiedName?.Right);
     return left === "" ? right : `${left}.${right}`;
   }
-  return Node_Text(node);
+  return node?.Kind === KindIdentifier || node?.Kind === KindStringLiteral ? Node_Text(node) : "";
 }
 
 function getModuleMarker(moduleIdentity: SourceSemanticsModuleRuntime | undefined, capability: SourceSemanticsModuleCapability, exportName: string): SourceCallMarkerDeclaration | SourceTypeMarkerDeclaration | undefined {

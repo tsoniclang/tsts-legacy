@@ -1,3 +1,4 @@
+import { elementAccess, propertyAccess } from "./type-checker-test-support.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -132,12 +133,20 @@ test("direct source queries are canonical and side-effect free across query orde
   const queries = [
     () => source.checker.getResolvedCallInfo(construction),
     () => source.checker.getResolvedCallInfo(call),
-    () => source.checker.getResolvedPropertyAccessInfo(property),
-    () => source.checker.getResolvedElementAccessInfo(element),
-    () => source.checker.getTypeAtLocation(assertion),
-    () => source.checker.getTypeAtLocation(binary),
-    () => source.checker.getResolvedIterationInfo(iteration),
-    () => source.checker.getResolvedCallableCompletionInfo(callable),
+    () => propertyAccess(source.checker, property),
+    () => elementAccess(source.checker, element),
+    () => source.checker.getTypeAtLocation(assertion)?.type,
+    () => source.checker.getTypeAtLocation(binary)?.type,
+    () => {
+      const selected = source.checker.acquireResolvedIteration(iteration, () => null);
+      assert.equal(selected.kind, "complete");
+      return selected.value;
+    },
+    () => {
+      const selected = source.checker.acquireCallableEnd(callable, source.ast.body(callable), () => null);
+      assert.equal(selected.kind, "complete");
+      return selected.value;
+    },
   ] as const;
 
   const first = queries.map((query) => query());

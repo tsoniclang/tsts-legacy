@@ -13,6 +13,8 @@ export {
   defaultValueFactKey,
   defineExtensionFactKey,
   fieldFactKey,
+  getProviderMemberSurfaceKey,
+  isProviderWellKnownSymbolName,
   flowStateFactKey,
   functionPointerFactKey,
   pointerFactKey,
@@ -58,6 +60,7 @@ export type {
   ExtensionHostOptions,
   ExtensionImportKind,
   ExtensionInitializeContext,
+  ProviderExportMaterializationContext,
   FieldFact,
   FlowStateFact,
   FunctionPointerFact,
@@ -128,21 +131,33 @@ export type {
 export { ParseBuildCommandLine, ParseCommandLine } from "./internal/tsoptions/commandlineparser.js";
 export type { ParsedBuildCommandLine } from "./internal/tsoptions/parsedbuildcommandline.js";
 export type { ParsedCommandLine } from "./internal/tsoptions/parsedcommandline.js";
-export { barebonesLibContent, formatDiagnostics, transpile, transpileDeclaration, transpileModule } from "./services/transpile.js";
+export { barebonesLibContent, flattenDiagnosticMessageText, formatDiagnostics, transpile, transpileDeclaration, transpileModule } from "./services/transpile.js";
 export type { TranspileCompilerOptions, TranspileCompilerOptionValue, TranspileOptions, TranspileOutput } from "./services/transpile.js";
+export { getDiagnosticRunMembers } from "./services/diagnostic-run-members.js";
 export type {
+  ResolvedAliasStep,
+  ResolvedAliasTarget,
   ResolvedSourceCallInfo,
-  ResolvedSourceCallableCompletionInfo,
+  ResolvedSourceAsyncFunctionInfo,
+  ResolvedSourceAwaitInfo,
   ResolvedSourceElementAccessInfo,
+  ResolvedSourceFlowCondition,
+  ResolvedSourceFlowConditionInfo,
+  ResolvedSourceIntrinsicValueInfo,
   ResolvedSourceIterationInfo,
   ResolvedSourceGeneratorInfo,
   ResolvedSourceObjectLiteralElementInfo,
   ResolvedSourceObjectLiteralElementKind,
   ResolvedSourcePropertyAccessInfo,
+  ResolvedSourcePropertyNameInfo,
   ResolvedSourceResourceManagementInfo,
   ResolvedSourceStorageInfo,
+  ResolvedSourceTypeInfo,
+  ResolvedModuleExport,
+  ResolvedSourceModuleLink,
   ResolvedSourceWellKnownSymbolInfo,
   ResolvedSourceYieldInfo,
+  SourceTypeRequest,
   TypeCheckerQueries,
 } from "./services/type-checker.js";
 export { createCompilerHost, createInMemoryFileSystem, getBundledLibraryClosure, getBundledLibraryPath, withBundledLibraries } from "./services/embedding-host.js";
@@ -152,18 +167,120 @@ export type {
   AstModifierKind,
   AstReader,
   AstRegularExpressionLiteralSyntax,
+  AstSourceRange,
   AstVariableDeclarationKind,
 } from "./services/ast-reader.js";
 export { createCompilerSession, createCompilerSessionFromFiles, createCompilerSessionFromProgram } from "./services/compiler-session.js";
 export type { CompilerDiagnosticKind, CompilerSession, CompilerSessionOptions, InMemoryCompilerSessionOptions } from "./services/compiler-session.js";
+export type { NativeCheckerAdmission } from "./internal/checker/resource-admission.js";
 export type {
+  CompletedRestTupleUnion,
+  CompletedTupleFormal,
+  StructuredTypeInventory,
+  TypeConditionalComponents,
+  TypeConditionalBranch,
   TypeIndexInfo,
+  TypeIntrinsicNullishFlags,
+  TypeMappedPropertyInfo,
+  TypePropertyHeader,
+  TypePropertyHeaderInventory,
   TypePropertyInfo,
+  TypePropertyInventory,
+  TypePropertyRead,
+  TypeReferenceArgumentInfo,
   TypeSignatureParameterInfo,
+  TypeSignatureInfo,
   TypeSignatureThisParameterInfo,
   TypeShapeQueries,
   TypeTupleElementInfo,
+  TypeTupleInfo,
+  NativeArrayTypeInfo,
 } from "./services/type-shape.js";
+export type { RetainedTypeAliasApplication, TypeAliasApplicationInfo, TypeAliasConditionalStep } from "./services/type-applications.js";
+export type { TypeIndexedAccessComponents, TypeIndexedAccessMember, TypeIndexedAccessSelection } from "./services/type-indexed-access.js";
+export type { TypeKeyOfComponents, TypeSubstitutionComponents, TypeTemplateLiteralComponents } from "./services/type-dependent-operands.js";
 export type { Node, SourceFile } from "./internal/ast/ast.js";
+export type { Diagnostic } from "./internal/ast/diagnostic.js";
 export type { Symbol } from "./internal/ast/symbol.js";
+export * from "./internal/ast/symbolflags.js";
+export type { NodeFlags } from "./internal/ast/generated/flags.js";
+export {
+  NodeFlagsNone,
+  NodeFlagsLet,
+  NodeFlagsConst,
+  NodeFlagsUsing,
+  NodeFlagsReparsed,
+  NodeFlagsSynthesized,
+  NodeFlagsOptionalChain,
+  NodeFlagsExportContext,
+  NodeFlagsContainsThis,
+  NodeFlagsHasImplicitReturn,
+  NodeFlagsHasExplicitReturn,
+  NodeFlagsDisallowInContext,
+  NodeFlagsYieldContext,
+  NodeFlagsDecoratorContext,
+  NodeFlagsAwaitContext,
+  NodeFlagsDisallowConditionalTypesContext,
+  NodeFlagsThisNodeHasError,
+  NodeFlagsJavaScriptFile,
+  NodeFlagsThisNodeOrAnySubNodesHasError,
+  NodeFlagsHasAsyncFunctions,
+  NodeFlagsPossiblyContainsDynamicImport,
+  NodeFlagsPossiblyContainsImportMeta,
+  NodeFlagsHasJSDoc,
+  NodeFlagsJSDoc,
+  NodeFlagsAmbient,
+  NodeFlagsInWithStatement,
+  NodeFlagsJsonFile,
+  NodeFlagsPossiblyContainsDeprecatedTag,
+  NodeFlagsUnreachable,
+  NodeFlagsReparserTransformedLiteral,
+  NodeFlagsBlockScoped,
+  NodeFlagsConstant,
+  NodeFlagsAwaitUsing,
+  NodeFlagsReachabilityCheckFlags,
+  NodeFlagsReachabilityAndEmitFlags,
+  NodeFlagsContextFlags,
+  NodeFlagsTypeExcludesFlags,
+  NodeFlagsPermanentlySetIncrementalFlags,
+  NodeFlagsIdentifierHasExtendedUnicodeEscape,
+  NodeFlagsIdentifierIsInJSDocNamespace,
+  NodeFlagsNestedNamespace,
+} from "./internal/ast/generated/flags.js";
+export * from "./internal/ast/tokenflags.js";
+export * from "./internal/core/scriptkind.js";
+export { ScriptKind_String } from "./internal/core/scriptkind_stringer_generated.js";
+export * from "./internal/core/languagevariant.js";
+export { LanguageVariant_String } from "./internal/core/languagevariant_stringer_generated.js";
+export type { CommentDirective, CommentDirectiveKind } from "./internal/ast/ast.js";
+export { CommentDirectiveKindExpectError, CommentDirectiveKindIgnore, CommentDirectiveKindUnknown } from "./internal/ast/ast.js";
 export type { ContextFlags, Signature, Type } from "./internal/checker/types.js";
+export type {
+  ResolvedCallApplicationEvidence,
+  ResolvedCallArgumentEvidence,
+  ResolvedCallArgumentMap,
+  ResolvedCallEvidence,
+  ResolvedCallInterfaceApplication,
+  ResolvedCallInferenceContribution,
+  ResolvedCallInferenceEvidence,
+  ResolvedCallInferenceOrigin,
+  ResolvedCallInferencePathPart,
+  ResolvedCallSelectionEvidence,
+  ResolvedCallTypeArgumentEvidence,
+  ResolvedCheckedCallCandidateEvidence,
+  ResolvedCheckedComponentEvidence,
+  ResolvedCheckerBackingConstraint,
+  ResolvedCheckerDiagnosticOwnership,
+  ResolvedCheckerDiagnosticCoverage,
+  ResolvedInterfaceCallOccurrence,
+  ResolvedOriginalSignatureEvidence,
+} from "./internal/checker/types.js";
+export { readOriginalSignature } from "./internal/checker/original-signature-evidence.js";
+export { hasDeclaredIndexReadEvidence } from "./internal/checker/checker/source-type-answers.js";
+export { ContextFlagsSkipBindingPatterns, TypeFlagsConditional, TypeFlagsEnumLike, TypeFlagsIndexedAccess, TypeFlagsSubstitution, TypeFlagsUniqueESSymbol } from "./internal/checker/types.js";
+export { prepareSourceImports } from "./services/compiler-session.js";
+export type { PreparedImportDiagnostic, SourceImportPreparation, SourceImportPreparationInput } from "./services/compiler-session.js";
+export type {
+  SourceImportPreparationReference,
+  SourceImportPreparationFile,
+} from "./services/source-import-preparation.js";
