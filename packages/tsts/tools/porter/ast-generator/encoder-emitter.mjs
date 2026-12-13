@@ -146,13 +146,6 @@ function emitOwnerEncoder(schema, owner, source, sourceOwner, sourceKinds, lines
     lines.push(`    ${child},`);
   }
   lines.push(`  ];`);
-  if (owner === "JSDocParameterOrPropertyTag") {
-    lines.push(`  if (!node.IsNameFirst) {`);
-    lines.push(`    const second = children[1]!;`);
-    lines.push(`    children[1] = children[2]!;`);
-    lines.push(`    children[2] = second;`);
-    lines.push(`  }`);
-  }
   lines.push(`  return {`);
   lines.push(`    wireKind,`);
   lines.push(`    dataType: ${dataType},`);

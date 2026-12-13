@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { targetAstNodeEncoding } from "../internal/ast/generated/encoder.js";
+import {
+  NewJSDocParameterOrPropertyTag,
+  NewJSDocTypeExpression,
+  NewKeywordTypeNode,
+} from "../internal/ast/generated/factory.js";
+import {
+  KindJSDocParameterTag,
+  KindJSDocPropertyTag,
+  KindStringKeyword,
+} from "../internal/ast/generated/kinds.js";
+import { NewNodeFactory } from "../internal/ast/spine.js";
 import type { SourceFileParseOptions } from "../internal/ast/parseoptions.js";
 import { ScriptKindTS } from "../internal/core/scriptkind.js";
 import { ParseSourceFile } from "../internal/parser/parser/statements-declarations.js";
@@ -32,6 +44,26 @@ import {
 const sourceText = `import { original } from "./dependency.js";
 export const value: number = original + 2;
 `;
+
+test("target AST encodes JSDoc names before types for both source orders", () => {
+  const factory = NewNodeFactory({});
+  for (const kind of [KindJSDocParameterTag, KindJSDocPropertyTag]) {
+    const tag = NewIdentifier(factory, kind === KindJSDocParameterTag ? "param" : "property");
+    const name = NewIdentifier(factory, "value");
+    const type = NewJSDocTypeExpression(factory, NewKeywordTypeNode(factory, KindStringKeyword));
+    assert.ok(tag && name && type);
+    for (const nameFirst of [false, true]) {
+      const node = NewJSDocParameterOrPropertyTag(factory, kind, tag, name, false, type, nameFirst, undefined);
+      assert.ok(node);
+      const row = targetAstNodeEncoding(node);
+      assert.equal(row.wireKind, kind);
+      assert.equal(row.commonData, nameFirst ? 1 << 25 : 0);
+      assert.equal(row.children[0]?.node === tag, true);
+      assert.equal(row.children[1]?.node === name, true);
+      assert.equal(row.children[2]?.node === type, true);
+    }
+  }
+});
 
 test("target AST rewrite transforms exact nodes without a second parser", () => {
   const sourceFile = parse(sourceText);
