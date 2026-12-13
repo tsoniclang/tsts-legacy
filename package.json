@@ -46,8 +46,9 @@
     "status": "git status --short --branch"
   },
   "devDependencies": {
-    "@types/node": "latest",
-    "@unicode/unicode-15.1.0": "^1.6.16",
-    "typescript": "^6.0.3"
+    "@types/node": "26.6.11",
+    "@typescript/typescript6": "6.0.2",
+    "@unicode/unicode-15.1.0": "2.1.1",
+    "typescript": "7.0.2"
   }
 }

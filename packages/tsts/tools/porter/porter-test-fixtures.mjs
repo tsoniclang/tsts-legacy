@@ -2,6 +2,7 @@ export const baseConfig = {
   goModulePath: "github.com/microsoft/typescript-go",
   primaryUnitKinds: ["constGroup", "func", "method", "type", "varGroup"],
   tsRoot: "packages/tsts/src",
+  astPrinterSchemaInput: "packages/tsts/schema/tsgo/print/ast.json",
   policies: [
     { match: "**/*_test.go", category: "test", reason: "test reason" },
     { match: "**/*_generated.go", category: "generated", reason: "generated reason" },

@@ -2,11 +2,15 @@ const DATA_CHILDREN = "TargetAstNodeDataChildren";
 const DATA_STRING = "TargetAstNodeDataString";
 const DATA_EXTENDED = "TargetAstNodeDataExtended";
 
-export function emitEncoder(schema) {
+export function emitEncoder(schema, printer) {
   const lines = [];
   const owners = schema.nodeNames();
   const castOwners = owners.filter((owner) => owner !== "SourceFile");
   const kinds = kindOwners(schema);
+  const printerKinds = kindOwners(printer);
+  const wireKinds = new Map(printer.kindElementNames().map((kind, index) => [kind, index]));
+  const ownersByWire = new Map();
+  const sourceKinds = new Set(schema.kindElementNames());
 
   lines.push(`import type { GoPtr } from "../../../go/compat.js";`);
   lines.push(`import { AsSourceFile } from "../ast.js";`);
@@ -37,6 +41,7 @@ export function emitEncoder(schema) {
   lines.push(`}`);
   lines.push("");
   lines.push(`export interface TargetAstNodeEncoding {`);
+  lines.push(`  readonly wireKind: number;`);
   lines.push(`  readonly dataType: 0 | 1 | 2;`);
   lines.push(`  readonly commonData: number;`);
   lines.push(`  readonly children: readonly TargetAstEncodedChild[];`);
@@ -51,7 +56,18 @@ export function emitEncoder(schema) {
   for (const [kind, owner] of [...kinds.entries()].sort(([left], [right]) => left.localeCompare(right))) {
     const cast = owner === "SourceFile" ? "AsSourceFile" : `As${owner}`;
     lines.push(`    case Kind${kind}:`);
-    lines.push(`      return encode${owner}(${cast}(node)!);`);
+    const wireOwner = printerKinds.get(kind);
+    const ordinal = wireKinds.get(kind);
+    if (ordinal === undefined) {
+      lines.push(`      throw new globalThis.Error("TS-Go printer has no kind ${kind}");`);
+      continue;
+    }
+    if (!wireOwner) throw new Error(`missing printer declaration for ${kind}`);
+    if (ownersByWire.has(wireOwner) && ownersByWire.get(wireOwner) !== owner) {
+      throw new Error(`ambiguous source declaration for ${wireOwner}`);
+    }
+    ownersByWire.set(wireOwner, owner);
+    lines.push(`      return encode${wireOwner}(${cast}(node)!, ${ordinal});`);
   }
   lines.push(`    default:`);
   lines.push(`      throw new globalThis.Error("TS-Go target AST encoder has no schema owner for kind " + node.Kind);`);
@@ -59,7 +75,9 @@ export function emitEncoder(schema) {
   lines.push(`}`);
   lines.push("");
 
-  for (const owner of owners) emitOwnerEncoder(schema, owner, lines);
+  for (const [wireOwner, sourceOwner] of ownersByWire) {
+    emitOwnerEncoder(printer, wireOwner, schema, sourceOwner, sourceKinds, lines);
+  }
   return lines.join("\n");
 }
 
@@ -95,17 +113,38 @@ function encodedMembers(schema, owner) {
   );
 }
 
-function emitOwnerEncoder(schema, owner, lines) {
+function emitOwnerEncoder(schema, owner, source, sourceOwner, sourceKinds, lines) {
+  const inputs = new Map(encodedMembers(source, sourceOwner).map(member => [member.name, member]));
   const members = encodedMembers(schema, owner);
   const children = members.filter((member) => member.isChild());
   if (children.length > 8) {
     throw new Error(`${owner} has ${children.length} encoded children; protocol supports 8`);
   }
   const dataType = nodeDataType(schema, owner, members);
-  lines.push(`function encode${owner}(node: ${owner}): TargetAstNodeEncoding {`);
-  const common = emitCommonData(schema, owner, members, dataType, lines);
+  lines.push(`function encode${owner}(node: ${sourceOwner}, wireKind: number): TargetAstNodeEncoding {`);
+  for (const member of members) {
+    const input = inputs.get(member.name);
+    if (!input) {
+      if (member.optional && member.isChild()) continue;
+      throw new Error(`missing source field for ${owner}.${member.name}`);
+    }
+    if (input.listKind !== member.listKind || input.isChild() !== member.isChild()) {
+      throw new Error(`different source field shape for ${owner}.${member.name}`);
+    }
+  }
+  for (const input of inputs.values()) {
+    if (members.some(member => member.name === input.name)) continue;
+    if (!input.isChild()) throw new Error(`unrepresented ${sourceOwner}.${input.name}`);
+    lines.push(`  if (node.${input.name} !== undefined) throw new globalThis.Error("${owner} cannot encode ${input.name}");`);
+  }
+  const common = emitCommonData(schema, owner, members, dataType, sourceKinds, lines);
   lines.push(`  const children: TargetAstEncodedChild[] = [`);
-  for (const member of children) lines.push(`    ${childExpression(member)},`);
+  for (const member of children) {
+    const child = inputs.has(member.name)
+      ? childExpression(member)
+      : `{ name: ${JSON.stringify(member.name)}, present: false, required: false, raw: false }`;
+    lines.push(`    ${child},`);
+  }
   lines.push(`  ];`);
   if (owner === "JSDocParameterOrPropertyTag") {
     lines.push(`  if (!node.IsNameFirst) {`);
@@ -115,6 +154,7 @@ function emitOwnerEncoder(schema, owner, lines) {
     lines.push(`  }`);
   }
   lines.push(`  return {`);
+  lines.push(`    wireKind,`);
   lines.push(`    dataType: ${dataType},`);
   lines.push(`    commonData: ${common},`);
   lines.push(`    children,`);
@@ -157,13 +197,10 @@ function childExpression(member) {
       : "true";
     return `{ name: ${JSON.stringify(member.name)}, present: ${present}, required: ${required}, raw: false, nodes: ${value}?.Nodes ?? [], list: ${value} }`;
   }
-  const requiredExpression = member.name === "Expression"
-    ? `(node.Kind === KindDefaultClause ? false : ${required})`
-    : String(required);
-  return `{ name: ${JSON.stringify(member.name)}, present: ${value} !== undefined, required: ${requiredExpression}, raw: false, node: ${value} }`;
+  return `{ name: ${JSON.stringify(member.name)}, present: ${value} !== undefined, required: ${required}, raw: false, node: ${value} }`;
 }
 
-function emitCommonData(schema, owner, members, dataType, lines) {
+function emitCommonData(schema, owner, members, dataType, sourceKinds, lines) {
   if (dataType === DATA_EXTENDED) return "0";
   if (members.some(containsAny)) return "0";
   let bit = 24;
@@ -191,6 +228,7 @@ function emitCommonData(schema, owner, members, dataType, lines) {
     lines.push(`  let ${encodedName} = 0;`);
     lines.push(`  switch (node.${member.name}) {`);
     kinds.forEach((kind, kindIndex) => {
+      if (!sourceKinds.has(kind)) return;
       lines.push(`    case Kind${kind}:`);
       lines.push(`      ${encodedName} = ${kindIndex + (member.optional ? 1 : 0)};`);
       lines.push(`      break;`);

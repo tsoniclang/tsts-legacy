@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -68,6 +69,12 @@ export function buildSchemaSourceSyncStatus(config) {
   const sourceRoot = resolveRepo(config.sourceRoot);
   const mismatches = [];
   const normalize = (text) => text.replace(/\r\n/g, "\n");
+  for (const [schema, digest] of Object.entries(config.printerSourceDigests ?? {})) {
+    const input = resolveRepo(schema);
+    if (!existsSync(input) || createHash("sha256").update(readFileSync(input)).digest("hex") !== digest) {
+      mismatches.push({ schema, source: digest, reason: "printer input differs from pinned Microsoft source" });
+    }
+  }
   for (const check of checks) {
     const schemaPath = resolveRepo(check.schema);
     const sourcePath = path.join(sourceRoot, check.source);

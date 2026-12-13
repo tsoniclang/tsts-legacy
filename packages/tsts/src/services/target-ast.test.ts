@@ -4,7 +4,12 @@ import type { SourceFileParseOptions } from "../internal/ast/parseoptions.js";
 import { ScriptKindTS } from "../internal/core/scriptkind.js";
 import { ParseSourceFile } from "../internal/parser/parser/statements-declarations.js";
 import {
+  HEADER_OFFSET_EXTENDED_DATA,
   HEADER_OFFSET_NODES,
+  HEADER_OFFSET_STRING_TABLE_OFFSETS,
+  HEADER_OFFSET_STRUCTURED_DATA,
+  NODE_OFFSET_DATA,
+  NODE_OFFSET_FLAGS,
   KIND_NODE_LIST,
   NODE_LEN,
 } from "../internal/ast/generated/protocol.js";
@@ -82,7 +87,7 @@ test("target AST print encoding preserves parsed node-list ranges", () => {
   assert.equal(rangedLists, lists);
 });
 
-test("target AST print encoding completes parser-optional wire metadata", () => {
+test("target AST print encoding preserves absent property metadata on the wire", () => {
   const sourceFile = parse(`interface Shape { value: number }
 const shorthand = 2;
 export const shape = { value: 1, shorthand };
@@ -115,11 +120,62 @@ export const shape = { value: 1, shorthand };
   assert.equal(propertyAssignments, 1);
   assert.equal(propertySignatures, 1);
   assert.equal(shorthandAssignments, 1);
-  assert.ok(encodeTargetSourceFileForPrinting(sourceFile).length > sourceText.length);
+  const payload = encodeTargetSourceFileForPrinting(sourceFile);
+  assert.ok(payload.length > sourceText.length);
+  const masks = wireRows(payload).map(({ kind, mask }) => [kind, mask]);
+  assert.deepEqual(masks.filter(([kind]) => kind === 172 || kind === 303 || kind === 304), [
+    [172, 0b01010],
+    [303, 0b10010],
+    [304, 0b00010],
+  ]);
   assert.equal(propertyAssignment?.Type, undefined);
   assert.equal(propertySignature?.Initializer, undefined);
   assert.equal(shorthandAssignment?.Type, undefined);
 });
+
+test("printer schema owns keyword ordinals, module slots, clause shapes and trailing commas", () => {
+  const payload = encodeTargetSourceFileForPrinting(parse(`
+namespace Example { export const items = [1,2,]; }
+function f(input: number) { switch(input) { case 1: break; default: break; } }
+`));
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  assert.equal(payload[3], 10);
+  assert.equal(view.getUint32(HEADER_OFFSET_STRING_TABLE_OFFSETS, true), 64);
+  const rows = wireRows(payload);
+  assert.equal(rows.filter(row => row.kind === 149).length, 1);
+  assert.equal(rows.find(row => row.kind === 268)?.mask, 0b1010);
+  assert.equal(rows.find(row => row.kind === 298)?.mask, 1);
+  assert.equal(rows.find(row => row.kind === 297)?.mask, 3);
+  assert.equal(rows.filter(row => row.kind === KIND_NODE_LIST && row.flags === 1).length, 1);
+});
+
+test("printer encodes source metadata and multi-byte reference positions and lengths", () => {
+  const source = parse("");
+  source.ReferencedFiles.push({ pos: 256, end: 0x12345, FileName: "界".repeat(100), ResolutionMode: 0, Preserve: true });
+  const payload = encodeTargetSourceFileForPrinting(source);
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const structured = view.getUint32(HEADER_OFFSET_STRUCTURED_DATA, true);
+  const extended = view.getUint32(HEADER_OFFSET_EXTENDED_DATA, true);
+  assert.equal(structured - extended, 20 * 4);
+  assert.equal(view.getUint32(extended + 13 * 4, true), view.getUint32(extended, true));
+  assert.deepEqual([...payload.subarray(structured, structured + 13)], [
+    0x91, 0x95, 0xcd, 1, 0, 0xce, 0, 1, 0x23, 0x45, 0xda, 1, 0x2c,
+  ]);
+});
+
+function wireRows(payload: Uint8Array) {
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const start = view.getUint32(HEADER_OFFSET_NODES, true);
+  const result = [];
+  for (let offset = start + NODE_LEN; offset < payload.length; offset += NODE_LEN) {
+    result.push({
+      kind: view.getUint32(offset, true),
+      flags: view.getUint32(offset + NODE_OFFSET_FLAGS, true),
+      mask: view.getUint32(offset + NODE_OFFSET_DATA, true) & 0xff,
+    });
+  }
+  return result;
+}
 
 function parse(text: string) {
   const sourceFile = ParseSourceFile(

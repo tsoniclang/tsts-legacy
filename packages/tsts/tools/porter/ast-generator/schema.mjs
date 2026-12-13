@@ -32,6 +32,7 @@ export function astConfig(config) {
     tsRoot,
     schemaDir: config.astSchemaDir ?? "packages/tsts/schema/tsgo",
     generatedDir: config.astGeneratedDir ?? "internal/ast/generated",
+    printerSchemaInput: config.astPrinterSchemaInput,
     protocolInput: config.astProtocolInput ?? "packages/tsts/schema/tsgo/protocol.ts",
     schemaInputs: config.astSchemaInputs ?? [
       "packages/tsts/schema/tsgo/ast.json",
@@ -50,6 +51,7 @@ export function loadAstSchema(config) {
   return {
     ast: JSON.parse(readFileSync(astJsonPath, "utf8")),
     nodeFlagsSource: readFileSync(nodeFlagsPath, "utf8"),
+    printerAst: JSON.parse(readFileSync(resolveRepo(ac.printerSchemaInput), "utf8")),
     protocolSource: readFileSync(resolveRepo(ac.protocolInput), "utf8"),
     symbolFlagsSource: readFileSync(symbolFlagsPath, "utf8"),
   };
